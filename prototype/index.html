@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DSH Asciify · Earth &amp; Moon</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="stage-pane approaching" id="stage" data-view="earth-ambient">
+      <canvas class="celestial-canvas" id="celestial-canvas" aria-label="地球与月球交互空状态画布"></canvas>
+
+      <header class="hud-top">
+        <div class="brand-chip">
+          <span class="brand-dot"></span>
+          <span class="brand-name">DSH Asciify</span>
+          <span class="brand-sep">/</span>
+          <span class="view-label" id="view-label">地球</span>
+        </div>
+
+        <div class="hud-actions" id="hud-actions">
+          <button type="button" class="pill-btn" id="btn-theme" title="切换深浅背景适配">浅色</button>
+          <button type="button" class="pill-btn" id="btn-reading" title="模拟进入有消息状态（验证 rAF 归零）">模拟阅读态</button>
+          <button type="button" class="pill-btn" id="btn-reset" title="返回地球静默场">重置</button>
+        </div>
+      </header>
+
+      <section class="hero-center" id="hero-center">
+        <h1 class="hero-greeting" id="hero-greeting">接下来做什么？</h1>
+        <div class="mock-history" id="mock-history">
+          <div class="mock-msg user" id="mock-user">检查一下阅读态是否彻底停掉了后台绘制</div>
+          <div class="mock-msg">背景动画已暂停，累计执行 <span id="reading-raf-note">0</span> 次帧回调。</div>
+        </div>
+      </section>
+
+      <footer class="composer-wrap" id="composer-wrap">
+        <div class="composer-box">
+          <input
+            type="text"
+            class="composer-input"
+            id="composer-input"
+            placeholder="描述任务或提出问题"
+            autocomplete="off"
+          />
+          <div class="composer-hint">
+            <span id="interaction-hint">点击背景，查看地球与月球</span>
+            <span class="perf-tag" id="perf-tag">rAF 0 · 0.0 ms</span>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <script type="module" src="./app.ts"></script>
+  </body>
+</html>

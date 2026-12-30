@@ -9,6 +9,9 @@
   <body>
     <main class="stage-pane approaching" id="stage" data-view="earth-ambient">
       <canvas class="celestial-canvas" id="celestial-canvas" aria-label="地球与月球交互空状态画布"></canvas>
+      <div class="dsh-asciify-layer" id="custom-layer" style="display:none" aria-hidden="true">
+        <canvas class="dsh-asciify-canvas" id="custom-canvas"></canvas>
+      </div>
 
       <header class="hud-top">
         <div class="brand-chip">
@@ -19,6 +22,7 @@
         </div>
 
         <div class="hud-actions" id="hud-actions">
+          <button type="button" class="pill-btn" id="btn-custom" title="切换星体或上传自定义 MP4 / GIF">自定义</button>
           <button type="button" class="pill-btn" id="btn-theme" title="切换深浅背景适配">浅色</button>
           <button type="button" class="pill-btn" id="btn-reading" title="模拟进入有消息状态（验证 rAF 归零）">模拟阅读态</button>
           <button type="button" class="pill-btn" id="btn-reset" title="返回地球静默场">重置</button>

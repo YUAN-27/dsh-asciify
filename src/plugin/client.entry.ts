@@ -2,8 +2,18 @@ import React from 'react';
 import type { ChangeEvent } from 'react';
 import { CelestialCamera, hitTestCelestial } from '../celestial/camera.ts';
 import { CelestialRenderer } from '../celestial/renderer.ts';
+import { CustomStageController } from '../custom/controller.ts';
+import {
+  clearSavedCustomAsset,
+  loadSavedCustomAsset,
+  readBackgroundMode,
+  saveCustomAsset,
+  writeBackgroundMode,
+} from '../custom/storage.ts';
+import type { BakedCustomAsset, PluginBackgroundMode } from '../custom/types.ts';
 import { ZeroStateMachine } from '../state/machine.ts';
 import type { MachineOutput } from '../core/types.ts';
+import { AsciifyConfigPopover, POPOVER_CSS } from './config-popover.ts';
 
 const PACKAGE_NAME = 'dsh-asciify';
 const LOCALE_NS = 'dshAsciify';
@@ -63,9 +73,11 @@ const PLUGIN_CSS = `
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px;
   font-size: 13px;
 }
+${POPOVER_CSS}
 `;
 
 const h = React.createElement;
@@ -99,24 +111,29 @@ function isDarkTheme(): boolean {
 }
 
 /**
- * 独立于 React 渲染周期的空态天体宿主控制器：
- * - 单一 <canvas> 挂载到当前 [data-conversation-region="chat"]
- * - 发消息时停止 rAF 并淡出最后一帧，切会话时立即隐藏
- * - 点击空态背景区域触发地球 ↔ 轨道 ↔ 月球平滑穿梭
+ * 独立于 React 渲染周期的空态宿主控制器：
+ * - 互斥运行「地球 / 月球星体」与「自定义 MP4/GIF 动画」，永不同时占用两套 WebGL 上下文
+ * - 自定义模式采用类原生鲸鱼交互：默认静默零显存，点击空白丝滑涌现，播完或再点丝滑消散并回收 1×1 显存
+ * - 双入口打开极简实时抠像配置浮层（官方插件配置插槽 + 空态角落极淡按钮）
  */
 class AsciifyHostController {
   private host: HTMLElement | null = null;
   private layer: HTMLDivElement | null = null;
   private canvas: HTMLCanvasElement | null = null;
+  private fab: HTMLButtonElement | null = null;
   private renderer: CelestialRenderer | null = null;
+  private customController: CustomStageController | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private themeObserver: MutationObserver | null = null;
   private reducedMq: MediaQueryList | null = null;
 
   private readonly camera = new CelestialCamera('earth-ambient', readPatrolPhase());
   private readonly machine = new ZeroStateMachine({ resumeDelayMs: 120 });
+  private readonly popover: AsciifyConfigPopover;
 
   private enabled = readEnabled();
+  private bgMode: PluginBackgroundMode = readBackgroundMode();
+  private savedAsset: BakedCustomAsset | null = null;
   private sessionKey = 'default';
   private heroVisible = false;
   private composing = false;
@@ -126,16 +143,55 @@ class AsciifyHostController {
   private patrolSaveCounter = 0;
   private latestOutput: MachineOutput | null = null;
   private disposed = false;
+  private onStateNotify?: () => void;
 
-  constructor() {
+  constructor(onStateNotify?: () => void) {
+    this.onStateNotify = onStateNotify;
     this.reducedMq = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null;
     this.machine.subscribe((out) => this.applyMachineOutput(out));
+
+    this.popover = new AsciifyConfigPopover({
+      getMode: () => this.bgMode,
+      getSavedAsset: () => this.savedAsset,
+      isLight: () => !isDarkTheme(),
+      onModeChange: (mode) => this.setBackgroundMode(mode),
+      onSaveAsset: async (asset) => {
+        this.savedAsset = asset;
+        await saveCustomAsset(asset);
+        this.customController?.setAsset(asset);
+        this.onStateNotify?.();
+        if (this.bgMode === 'custom' && this.heroVisible && this.enabled) {
+          this.syncWhaleVisibility();
+          this.customController?.summon();
+        }
+      },
+      onClearAsset: async () => {
+        this.savedAsset = null;
+        await clearSavedCustomAsset();
+        this.customController?.setAsset(null);
+        this.syncWhaleVisibility();
+        this.onStateNotify?.();
+      },
+      onClose: () => {
+        if (this.fab) this.fab.dataset.open = '0';
+      },
+    });
+
+    // 仅在当前处于自定义模式时按需从 IndexedDB 恢复紧凑帧；星体模式下零 IDB 读取与零额外内存占用
+    if (this.bgMode === 'custom') {
+      void this.ensureSavedAssetLoaded();
+    }
 
     document.addEventListener('visibilitychange', this.onEnvChange);
     this.reducedMq?.addEventListener('change', this.onEnvChange);
 
     this.themeObserver = new MutationObserver(() => {
-      if (this.latestOutput?.visible) this.renderSingleFrame();
+      this.syncFabTheme();
+      if (this.bgMode === 'custom') {
+        this.customController?.refreshTheme();
+      } else if (this.latestOutput?.visible) {
+        this.renderSingleFrame();
+      }
     });
     this.themeObserver.observe(document.documentElement, {
       attributes: true,
@@ -150,10 +206,14 @@ class AsciifyHostController {
   }
 
   private readonly onEnvChange = (): void => {
+    if (document.visibilityState !== 'visible' && this.bgMode === 'custom') {
+      this.customController?.stopImmediate();
+    }
     this.syncMachine();
   };
 
   private readonly onPointerMove = (e: PointerEvent): void => {
+    if (this.bgMode !== 'celestial') return;
     if (!this.host || !this.heroVisible || !this.enabled || !this.latestOutput?.visible) return;
     const rect = this.host.getBoundingClientRect();
     const x = e.clientX - rect.left;
@@ -174,6 +234,7 @@ class AsciifyHostController {
     if (target?.closest('[data-conversation-region="composer"], textarea, [contenteditable="true"]')) {
       if (!this.composing) {
         this.composing = true;
+        this.customController?.setComposing(true);
         this.syncMachine();
       }
     }
@@ -184,27 +245,36 @@ class AsciifyHostController {
     const next = e.relatedTarget as HTMLElement | null;
     if (!next?.closest('[data-conversation-region="composer"], textarea, [contenteditable="true"]')) {
       this.composing = false;
+      this.customController?.setComposing(false);
       this.syncMachine();
     }
   };
 
   private readonly onHostClick = (e: MouseEvent): void => {
-    if (!this.host || !this.latestOutput?.visible) return;
-    if (e.button !== 0 || e.defaultPrevented) return;
-    // 拖动划词不误触缩放
+    if (!this.host || !this.enabled || !this.heroVisible) return;
+    if (e.button !== 0 || e.defaultPrevented || this.popover.isOpen) return;
     const sel = window.getSelection?.()?.toString().trim();
     if (sel) return;
 
     const target = e.target as HTMLElement | null;
-    // 仅跳过真正的可交互控件（注意：DSH 空态外层本身带 data-slot，绝对不能过滤 [data-slot]！）
     if (
       target?.closest(
-        'button, a, input, textarea, select, label, [role="button"], [role="textbox"], [role="combobox"], [role="option"], [role="menuitem"], [contenteditable="true"], form'
+        '.dsh-asciify-fab, .dsh-asciify-backdrop, button, a, input, textarea, select, label, [role="button"], [role="textbox"], [role="combobox"], [role="option"], [role="menuitem"], [contenteditable="true"], form'
       )
     ) {
       return;
     }
 
+    // 自定义模式：点击空态空白丝滑召唤或提前收起（类原生鲸鱼交互）
+    if (this.bgMode === 'custom') {
+      if (this.savedAsset) {
+        this.customController?.toggleSummon();
+      }
+      return;
+    }
+
+    // 星体模式：仅点击地球或月球本体时切换视角
+    if (!this.latestOutput?.visible) return;
     const rect = this.host.getBoundingClientRect();
     const prev = this.camera.getView();
     const next = this.camera.handleClick(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
@@ -220,14 +290,68 @@ class AsciifyHostController {
   setEnabled(next: boolean): void {
     this.enabled = next;
     writeEnabled(next);
+    if (!next) {
+      this.customController?.stopImmediate();
+    }
+    this.syncFabVisibility();
+    this.syncWhaleVisibility();
     this.syncMachine();
+    this.onStateNotify?.();
   }
 
   isEnabled(): boolean {
     return this.enabled;
   }
 
+  getBackgroundMode(): PluginBackgroundMode {
+    return this.bgMode;
+  }
+
+  private async ensureSavedAssetLoaded(): Promise<void> {
+    if (this.savedAsset || this.disposed) return;
+    const asset = await loadSavedCustomAsset();
+    if (this.disposed || !asset) return;
+    if (this.bgMode === 'custom' || this.popover.isOpen) {
+      this.savedAsset = asset;
+      this.customController?.setAsset(asset);
+      this.syncWhaleVisibility();
+      this.onStateNotify?.();
+    }
+  }
+
+  setBackgroundMode(next: PluginBackgroundMode): void {
+    if (next === this.bgMode) return;
+    this.bgMode = next;
+    writeBackgroundMode(next);
+
+    if (next === 'celestial') {
+      // 切回星体模式时立即从 JS 内存释放自定义帧（IndexedDB 持久副本保留，切回自定义时毫秒恢复）
+      this.savedAsset = null;
+    } else {
+      void this.ensureSavedAssetLoaded();
+    }
+
+    // 互斥释放旧模式的 WebGL 上下文，确保两套引擎永不同时驻留显存
+    if (this.host) {
+      this.rebuildActiveEngine();
+    }
+    this.syncWhaleVisibility();
+    this.syncMachine();
+    this.onStateNotify?.();
+  }
+
+  openConfigPopover(): void {
+    if (this.fab) this.fab.dataset.open = '1';
+    void this.ensureSavedAssetLoaded().then(() => {
+      if (!this.disposed) this.popover.open();
+    });
+  }
+
   resetView(): void {
+    if (this.bgMode === 'custom') {
+      this.customController?.summon();
+      return;
+    }
     this.camera.setView('earth-ambient');
     if (this.latestOutput?.directive === 'static-first') {
       this.camera.snap();
@@ -243,12 +367,24 @@ class AsciifyHostController {
     }
     this.sessionKey = host.dataset.conversationSession || sessionKey || 'empty';
     this.heroVisible = true;
+    this.syncFabVisibility();
+    this.syncWhaleVisibility();
     this.syncMachine();
   }
 
   hide(host: HTMLElement): void {
     if (this.host !== host) return;
     this.heroVisible = false;
+    this.syncFabVisibility();
+    if (this.bgMode === 'custom') {
+      const session = this.host?.dataset.conversationSession;
+      const sameSession = !session || session === this.sessionKey;
+      if (sameSession) {
+        this.customController?.dismiss(true);
+      } else {
+        this.customController?.stopImmediate();
+      }
+    }
     this.syncMachine();
   }
 
@@ -262,20 +398,78 @@ class AsciifyHostController {
     const layer = document.createElement('div');
     layer.className = 'dsh-asciify-layer';
     layer.setAttribute('aria-hidden', 'true');
+    host.prepend(layer);
+    this.layer = layer;
 
+    // 空态角落极淡配置入口（平时 opacity 0.16 几乎隐形，悬停微显，进入对话自动隐藏）
+    const fab = document.createElement('button');
+    fab.type = 'button';
+    fab.className = 'dsh-asciify-fab';
+    fab.title = 'DSH Asciify 背景设置（星体 / 自定义 MP4·GIF）';
+    fab.textContent = '✦';
+    fab.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.openConfigPopover();
+    });
+    host.appendChild(fab);
+    this.fab = fab;
+    this.syncFabTheme();
+    this.syncFabVisibility();
+
+    this.rebuildActiveEngine();
+
+    this.resizeObserver = new ResizeObserver((entries) => {
+      if (host.dataset.contentPhase === 'active') return;
+      const box = entries[0]?.contentRect;
+      if (this.bgMode === 'custom') {
+        this.customController?.syncSize(box?.width, box?.height);
+      } else if (this.latestOutput?.visible && this.renderer?.syncSize(box?.width, box?.height)) {
+        this.renderSingleFrame();
+      }
+    });
+    this.resizeObserver.observe(layer);
+
+    host.addEventListener('pointermove', this.onPointerMove, { passive: true });
+    host.addEventListener('click', this.onHostClick);
+    host.addEventListener('focusin', this.onFocusIn);
+    host.addEventListener('focusout', this.onFocusOut);
+  }
+
+  /** 按当前模式按需挂载唯一一个 WebGL2 画布（自定义模式下彻底不加载 NASA 2K 贴图） */
+  private rebuildActiveEngine(): void {
+    this.stopLoop();
+    this.renderer?.dispose();
+    this.renderer = null;
+    this.customController?.dispose();
+    this.customController = null;
+    this.canvas?.remove();
+    this.canvas = null;
+
+    if (!this.layer || !this.host) return;
     const canvas = document.createElement('canvas');
     canvas.className = 'dsh-asciify-canvas';
-    layer.appendChild(canvas);
-    host.prepend(layer);
-
-    this.layer = layer;
+    this.layer.appendChild(canvas);
     this.canvas = canvas;
 
+    if (this.bgMode === 'custom') {
+      this.customController = new CustomStageController({
+        layer: this.layer,
+        canvas,
+        isLight: () => !isDarkTheme(),
+        isReducedMotion: () => Boolean(this.reducedMq?.matches),
+        onActivityChange: () => this.syncWhaleVisibility(),
+      });
+      this.customController.setComposing(this.composing);
+      this.customController.setAsset(this.savedAsset);
+      return;
+    }
+
+    this.layer.style.display = '';
     try {
       this.renderer = new CelestialRenderer(
         canvas,
         () => {
-          host.toggleAttribute('data-dsh-asciify', Boolean(this.latestOutput?.visible));
+          this.syncWhaleVisibility();
           this.renderSingleFrame();
           if (this.latestOutput?.shouldAnimate) this.startLoop();
         },
@@ -283,24 +477,7 @@ class AsciifyHostController {
       );
     } catch (err) {
       console.warn('[dsh-asciify] WebGL2 init failed:', err);
-      this.unmountCanvas();
-      return;
     }
-
-    this.resizeObserver = new ResizeObserver((entries) => {
-      // DSH 切换布局时重设画布尺寸会清空正在淡出的最后一帧；使用 contentRect 避免额外强制回流
-      if (!this.latestOutput?.visible || host.dataset.contentPhase === 'active') return;
-      const box = entries[0]?.contentRect;
-      if (this.renderer?.syncSize(box?.width, box?.height)) {
-        this.renderSingleFrame();
-      }
-    });
-    this.resizeObserver.observe(canvas);
-
-    host.addEventListener('pointermove', this.onPointerMove, { passive: true });
-    host.addEventListener('click', this.onHostClick);
-    host.addEventListener('focusin', this.onFocusIn);
-    host.addEventListener('focusout', this.onFocusOut);
   }
 
   private unmountCanvas(): void {
@@ -317,17 +494,45 @@ class AsciifyHostController {
     this.resizeObserver = null;
     this.renderer?.dispose();
     this.renderer = null;
+    this.customController?.dispose();
+    this.customController = null;
+    this.fab?.remove();
+    this.fab = null;
     this.layer?.remove();
     this.layer = null;
     this.canvas = null;
     this.host = null;
   }
 
+  private syncFabTheme(): void {
+    if (this.fab) this.fab.dataset.light = isDarkTheme() ? '0' : '1';
+  }
+
+  private syncFabVisibility(): void {
+    if (!this.fab) return;
+    this.fab.style.display = this.heroVisible ? 'inline-flex' : 'none';
+  }
+
+  private syncWhaleVisibility(): void {
+    if (!this.host) return;
+    if (!this.enabled) {
+      this.host.removeAttribute('data-dsh-asciify');
+      return;
+    }
+    if (this.bgMode === 'custom') {
+      // 自定义模式存在素材（或正在消散）时隐藏原生鲸鱼，点击空态只触发用户自定义动画
+      const hideWhale = Boolean((this.heroVisible && this.savedAsset) || this.customController?.isActive);
+      this.host.toggleAttribute('data-dsh-asciify', hideWhale);
+      return;
+    }
+    const active = Boolean(this.renderer && (this.latestOutput?.visible || this.renderer.isPresenting));
+    this.host.toggleAttribute('data-dsh-asciify', active);
+  }
+
   private syncMachine(): void {
-    // hero 插槽退出时，同会话的 chat 容器仍然挂载。
     const session = this.host?.dataset.conversationSession;
     this.machine.update({
-      enabled: this.enabled,
+      enabled: this.enabled && this.bgMode === 'celestial',
       mounted: Boolean(this.host?.isConnected),
       pageVisible: document.visibilityState === 'visible',
       sessionConfirmed: !session || session === this.sessionKey,
@@ -339,10 +544,9 @@ class AsciifyHostController {
 
   private applyMachineOutput(output: MachineOutput): void {
     this.latestOutput = output;
-    if (!this.canvas || !this.layer) return;
+    if (this.bgMode !== 'celestial' || !this.canvas || !this.layer) return;
     if (!output.shouldAnimate) this.stopLoop();
 
-    // 唤醒空态时立即恢复图层与画布尺寸，确保首帧渲染与平滑淡入无闪烁
     if (output.visible) {
       if (this.layer.style.display === 'none') {
         this.layer.style.display = '';
@@ -351,14 +555,10 @@ class AsciifyHostController {
       this.renderer?.syncSize();
     }
 
-    // 启用且挂载 WebGL2 后即接管原生鲸鱼，避免贴图首帧加载或消散期间原生鲸鱼闪现
-    const keepWhaleHidden = () =>
-      Boolean(this.renderer && (this.latestOutput?.visible || this.renderer.isPresenting));
     const syncLayerRest = () => {
-      const active = keepWhaleHidden();
-      this.host?.toggleAttribute('data-dsh-asciify', active);
+      const active = Boolean(this.renderer && (this.latestOutput?.visible || this.renderer.isPresenting));
+      this.syncWhaleVisibility();
       if (!active && this.layer && this.canvas) {
-        // 退场彻底结束后移出合成树并收缩 Swapchain 为 1×1，对话期间零显存/零合成开销
         this.layer.style.display = 'none';
         this.canvas.style.willChange = 'auto';
         this.renderer?.releaseBackingStore();
@@ -390,7 +590,7 @@ class AsciifyHostController {
   }
 
   private renderSingleFrame(): void {
-    if (!this.renderer?.ready || !this.latestOutput?.visible) return;
+    if (this.bgMode !== 'celestial' || !this.renderer?.ready || !this.latestOutput?.visible) return;
     this.renderer.render(this.camera.getSnapshot(), {
       bgHex: isDarkTheme() ? '#080808' : '#f4f4f4',
       quietStrength: 1.0,
@@ -403,11 +603,15 @@ class AsciifyHostController {
 
   private readonly tick = (now: number): void => {
     this.rafId = null;
-    if (!this.latestOutput?.shouldAnimate || !this.latestOutput.visible || !this.renderer?.ready) {
+    if (
+      this.bgMode !== 'celestial' ||
+      !this.latestOutput?.shouldAnimate ||
+      !this.latestOutput.visible ||
+      !this.renderer?.ready
+    ) {
       return;
     }
 
-    // 用户专注打字（composing）且不在缩放转场时，背景自动降频至 ~30FPS，把 50% GPU/主线程让给输入响应
     if (this.composing && !this.camera.getSnapshot().isSettling && now - this.lastDrawTs < 32) {
       this.rafId = window.requestAnimationFrame(this.tick);
       return;
@@ -452,6 +656,7 @@ class AsciifyHostController {
 
   dispose(): void {
     this.disposed = true;
+    this.popover.close();
     document.removeEventListener('visibilitychange', this.onEnvChange);
     this.reducedMq?.removeEventListener('change', this.onEnvChange);
     this.themeObserver?.disconnect();
@@ -473,20 +678,22 @@ export function apply(cordis: {
     register: (opts: Record<string, unknown>, comp: unknown) => () => void;
   };
 }): void {
-  const controller = new AsciifyHostController();
   const listeners = new Set<() => void>();
   const notify = () => listeners.forEach((fn) => fn());
+  const controller = new AsciifyHostController(notify);
 
   if (cordis.locale?.register) {
     cordis.effect(() =>
       cordis.locale!.register(LOCALE_NS, {
         zh: {
-          enabled: '启用地球/月球 ASCII 空态',
-          reset: '重置视角',
+          enabled: '启用 ASCII 空态背景',
+          configure: '配置星体 / 自定义动画',
+          reset: '重置 / 预览',
         },
         en: {
-          enabled: 'Enable ASCII Earth/Moon zero-state',
-          reset: 'Reset view',
+          enabled: 'Enable ASCII zero-state background',
+          configure: 'Configure Celestial / Custom',
+          reset: 'Reset / Preview',
         },
       })
     );
@@ -527,6 +734,13 @@ export function apply(cordis: {
       },
       () => controller.isEnabled()
     );
+    const mode = React.useSyncExternalStore(
+      (cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      () => controller.getBackgroundMode()
+    );
     const label = (k: string, fallback: string) => (typeof t === 'function' ? t(k) : fallback);
 
     return h(
@@ -543,16 +757,29 @@ export function apply(cordis: {
             notify();
           },
         }),
-        label('enabled', '启用地球/月球 ASCII 空态')
+        `${label('enabled', '启用 ASCII 空态背景')}（${mode === 'custom' ? '自定义动画' : '地球/月球'}）`
       ),
       h(
-        'button',
-        {
-          type: 'button',
-          onClick: () => controller.resetView(),
-          style: { padding: '4px 10px', cursor: 'pointer' },
-        },
-        label('reset', '重置视角')
+        'div',
+        { style: { display: 'inline-flex', gap: '8px' } },
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: () => controller.openConfigPopover(),
+            style: { padding: '4px 10px', cursor: 'pointer' },
+          },
+          label('configure', '配置星体 / 自定义动画')
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: () => controller.resetView(),
+            style: { padding: '4px 10px', cursor: 'pointer' },
+          },
+          label('reset', '重置 / 预览')
+        )
       )
     );
   }

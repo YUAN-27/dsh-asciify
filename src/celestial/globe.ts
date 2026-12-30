@@ -24,7 +24,7 @@ const FONT_FAMILY = "'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consol
 /**
  * 烘培 64 个按实测视觉密度严格升序排列的高清 ASCII 字形图集纹理（1024×24）。
  */
-function buildAsciiAtlasCanvas(): HTMLCanvasElement {
+export function buildAsciiAtlasCanvas(): HTMLCanvasElement {
   const scratch = document.createElement('canvas');
   scratch.width = TILE_W;
   scratch.height = TILE_H;

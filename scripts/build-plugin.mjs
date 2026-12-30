@@ -32,19 +32,42 @@ async function main() {
         },
       },
       assetsInlineLimit: 0,
-      minify: false,
+      minify: 'esbuild',
     },
     plugins: [
       {
         name: 'dsh-strip-inline-maps',
         transform(code, id) {
-          if (id.replace(/\\/g, '/').endsWith('/src/celestial/globe.ts')) {
-            return code.replace(
+          const norm = id.replace(/\\/g, '/');
+          let out = code;
+          if (norm.endsWith('/src/celestial/globe.ts')) {
+            out = out.replace(
               /function defaultMapUrls[\s\S]*?\n\}/,
               `function defaultMapUrls() { return ['/dsh-asciify/assets/land_ocean_ice_2048.jpg','/dsh-asciify/assets/cloud_combined_2048.jpg','/dsh-asciify/assets/lroc_color_2k.jpg']; }`
             );
           }
-          return null;
+          // 构建时精简 GLSL 注释与冗余缩进（保留 #version 300 es 首行换行），进一步压缩插件体积
+          if (norm.endsWith('/src/celestial/globe.ts') || norm.endsWith('/src/custom/renderer.ts')) {
+            out = out.replace(/`(#version 300 es[\s\S]*?)`/g, (_m, glsl) => {
+              const compact = glsl
+                .split('\n')
+                .map((line) => line.replace(/\/\/.*$/, '').trim())
+                .filter(Boolean)
+                .join('\n');
+              return '`' + compact + '`';
+            });
+          }
+          if (norm.endsWith('/src/plugin/config-popover.ts') || norm.endsWith('/src/plugin/client.entry.ts')) {
+            out = out.replace(/(const (?:POPOVER_CSS|PLUGIN_CSS) = `)([\s\S]*?)(`;)/g, (_m, head, css, tail) => {
+              const compact = css
+                .replace(/\/\*[\s\S]*?\*\//g, '')
+                .replace(/\s*\n\s*/g, ' ')
+                .replace(/\s*([{}:;,])\s*/g, '$1')
+                .trim();
+              return head + compact + tail;
+            });
+          }
+          return out === code ? null : out;
         },
       },
     ],

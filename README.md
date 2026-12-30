@@ -4,9 +4,9 @@
 
 DeepSeek Harness (DSH) 的纯 ASCII 地球与月球空态背景插件。
 
-- 默认在对话空态底部展示地球地平线，自动适配深色 / 浅色主题。
-- **点击地球或月球本体**可丝滑缩放，在高空无缝跨屏巡航与近景地平线之间切换（点击空白处不误触）。
-- 开始对话时自动消散退场并释放占用，回到新会话自动恢复。
+- 默认在对话空态底部展示地球地平线，自动适配深色 / 浅色主题；**点击地球或月球本体**可丝滑切换近景与高空无缝巡航。
+- 支持切换**自定义动画模式**（点空态右下角极淡 `✦` 图标打开配置）：上传 MP4 / GIF 后类原生鲸鱼交互——点击空白丝滑涌现、播完或再点自动消散并释放显存。
+- 开始对话时自动消散退场并彻底归零占用，回到新会话自动恢复。
 
 ## 效果展示
 
@@ -67,6 +67,15 @@ git clone https://github.com/YUAN-27/dsh-asciify.git <REPO_DIR>
    - `<PROFILE_DIR>/node_modules/dsh-asciify/client.js`
    - `<PROFILE_DIR>/node_modules/dsh-asciify/cordis.patch.yml`
 2. 提示用户**完全重启 DSH 客户端**生效（仅 `Ctrl+R` 刷新不会重新加载宿主清单）。
+
+### 6. 自定义动画素材须知（AI 部署完成后请务必主动告知用户）
+
+为保持插件极致轻量化（不内置几十 MB 的 AI 抠图模型、不拖慢 DSH 内存与启动速度），插件内置的是**轻量绿幕 / 蓝幕 / 纯色 / 透明底抠像**。请在部署完成后主动提醒用户：
+
+1. **导入前先确认视频素材是否符合要求**：优先使用**单一主体 + 绿幕 / 纯色 / 透明底**的短 MP4 或 GIF（推荐 3~6 秒），效果最干净锐利。
+2. **如果素材是复杂实景背景**：建议先做一次预抠像处理（导出为**绿幕 MP4** 或**透明底 GIF**）再拖入插件：
+   - **在线免折腾**：直接上传到 [unscreen.com](https://www.unscreen.com) 一键去背导出；
+   - **交给 AI 本地跑开源工具**：用户也可以直接让你（AI Agent）调用 GitHub 开源视频/图像抠像项目 [PeterL1n/RobustVideoMatting](https://github.com/PeterL1n/RobustVideoMatting)（视频专用，不闪烁）或 [danielgatis/rembg](https://github.com/danielgatis/rembg) 提前把视频转成绿幕 MP4 后再导入插件。
 
 ### 更新与卸载
 

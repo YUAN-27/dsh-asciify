@@ -14,6 +14,10 @@ DeepSeek Harness (DSH) 的纯 ASCII 地球与月球空态背景插件。
 | :---: | :---: |
 | [![地球缩放](assets/earth-zoom.gif)](assets/earth-zoom.mp4) | [![月球缩放](assets/moon-zoom.gif)](assets/moon-zoom.mp4) |
 
+| 自定义绿幕抠像 · ASCII 字符（点击查看高清 MP4） | 自定义绿幕抠像 · 细腻点阵（点击查看高清 MP4） |
+| :---: | :---: |
+| [![自定义绿幕抠像 ASCII](assets/custom-chroma-ascii.gif)](assets/custom-chroma-ascii.mp4) | [![自定义绿幕抠像 点阵](assets/custom-chroma-dot.gif)](assets/custom-chroma-dot.mp4) |
+
 ---
 
 ## AI 部署指南（For AI Agents）

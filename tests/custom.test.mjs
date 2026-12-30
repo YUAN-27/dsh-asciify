@@ -127,6 +127,10 @@ test('bakeCustomAsset packs compact RG8 frames and keeps byteLength bounded', ()
     ],
   };
   const baked = bakeCustomAsset(clip, DEFAULT_CUSTOM_CONFIG);
+  assert.equal(DEFAULT_CUSTOM_CONFIG.starfieldBg, true);
+  assert.equal(DEFAULT_CUSTOM_CONFIG.starGatherEffect, false);
+  assert.equal(baked.config.starfieldBg, true);
+  assert.equal(baked.config.starGatherEffect, false);
   assert.equal(baked.frameCount, 2);
   assert.ok(baked.width < w && baked.height < h, 'tight foreground crop should trim empty outer border');
   assert.equal(baked.frames[0].byteLength, baked.width * baked.height * 2);

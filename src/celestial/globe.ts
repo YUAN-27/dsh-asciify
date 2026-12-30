@@ -1,4 +1,5 @@
 import { projectOrbit } from './camera.ts';
+import { STARLIGHT_GLSL } from './starlight.ts';
 import type { CameraSnapshot, CelestialHitTarget } from './types.ts';
 
 // NASA GSFC / Reto Stöckli, Blue Marble (2002), land and clouds.
@@ -151,16 +152,7 @@ float sampleGlyph(float glyphIdx, vec2 localUv) {
   return smoothstep(0.18, 0.72, a);
 }
 
-// 稀疏星码（深空背景中低调的点、冒号与十字）
-float stars(vec2 p, vec2 cellId, vec2 localUv, float time) {
-  float h = hash(cellId);
-  if (h < 0.982) return 0.0;
-  float twinkle = 0.52 + 0.48 * sin(time * (0.4 + fract(h * 37.0) * 0.9) + h * 91.0);
-  float pick = h > 0.996 ? 12.0 : (h > 0.99 ? 7.0 : 2.0); // '+', ':', '.'
-  float g = sampleGlyph(pick, localUv);
-  float strength = smoothstep(0.982, 0.999, h);
-  return g * (0.14 + 0.52 * strength) * twinkle;
-}
+${STARLIGHT_GLSL}
 
 // 统一计算地球 / 月球某细胞中心的拟真灰度亮度 (0..1)
 float evalEarthTone(vec3 n, vec2 uv, vec3 sun, float time, out float seaOut, out float hazeOut, out float dayOut, out float fresnelOut) {
@@ -232,17 +224,16 @@ void main() {
   vec2 cellCenter = (cellId + 0.5) * cellSize;
   vec2 localUv = fract(pixel / cellSize);
 
-  // Pass 0: 深空稀疏 ASCII 星码（预乘 alpha 输出，零额外合成转换）
+  // Pass 0: 星空顶级深空微光背景（亚像素光学点光源，三层视差缓速漂移与呼吸，预乘 alpha 输出）
   if (pass == 0) {
     float starFade = 1.0;
     if (dissolve > 0.001) {
-      float starRel = hash(cellId + 19.3) * 0.52;
-      if (dissolve >= starRel + 0.24) discard;
-      starFade = 1.0 - smoothstep(starRel, starRel + 0.24, dissolve);
+      starFade = 1.0 - smoothstep(0.0, 0.65, dissolve);
+      if (starFade < 0.008) discard;
     }
-    float a = stars(pixel, cellId, localUv, pose.z) * body.w * starFade;
-    if (a < 0.008) discard;
-    color = vec4(vec3(inkBase * a), a);
+    vec4 sky = evalStarlightHeadliner(pixel, screen.xy, pose.z, isLight) * (body.w * starFade);
+    if (sky.a < 0.004) discard;
+    color = sky;
     return;
   }
 

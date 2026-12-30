@@ -152,8 +152,9 @@ function setBgMode(next: PluginBackgroundMode): void {
     stopLoop();
     canvasEl.style.visibility = 'hidden';
     renderer.releaseBackingStore();
+    customController.setEmptyVisible(manualBusinessState === 'idle-zero' || manualBusinessState === 'composing', true);
   } else {
-    customController.stopImmediate();
+    customController.setEmptyVisible(false, false);
     canvasEl.style.visibility = 'visible';
   }
   syncViewUi(camera.getView());
@@ -239,9 +240,7 @@ function applyMachineOutput(output: MachineOutput): void {
 
   if (bgMode === 'custom') {
     stopLoop();
-    if (showHistory) {
-      customController.dismiss(true);
-    }
+    customController.setEmptyVisible(!showHistory, true);
     return;
   }
 

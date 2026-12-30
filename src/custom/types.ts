@@ -20,6 +20,10 @@ export interface CustomPlaybackConfig {
   clipStartSec: number;
   /** 截取时长（秒，默认 5s） */
   clipDurationSec: number;
+  /** 自定义模式下是否显示零散 ASCII 星空背景（默认开启） */
+  starfieldBg: boolean;
+  /** 是否开启星尘汇聚/由外向内散回星空动效（默认关闭，依赖 starfieldBg） */
+  starGatherEffect: boolean;
   matting: CustomMattingOptions;
 }
 
@@ -34,6 +38,8 @@ export const DEFAULT_CUSTOM_CONFIG: CustomPlaybackConfig = {
   scale: 0.92,
   clipStartSec: 0,
   clipDurationSec: 5,
+  starfieldBg: true,
+  starGatherEffect: false,
   matting: { ...DEFAULT_CUSTOM_MATTING },
 };
 

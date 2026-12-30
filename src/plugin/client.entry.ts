@@ -206,8 +206,9 @@ class AsciifyHostController {
   }
 
   private readonly onEnvChange = (): void => {
-    if (document.visibilityState !== 'visible' && this.bgMode === 'custom') {
-      this.customController?.stopImmediate();
+    if (this.bgMode === 'custom') {
+      const visible = document.visibilityState === 'visible' && this.heroVisible && this.enabled;
+      this.customController?.setEmptyVisible(visible, false);
     }
     this.syncMachine();
   };
@@ -290,8 +291,8 @@ class AsciifyHostController {
   setEnabled(next: boolean): void {
     this.enabled = next;
     writeEnabled(next);
-    if (!next) {
-      this.customController?.stopImmediate();
+    if (this.bgMode === 'custom') {
+      this.customController?.setEmptyVisible(next && this.heroVisible, false);
     }
     this.syncFabVisibility();
     this.syncWhaleVisibility();
@@ -368,6 +369,9 @@ class AsciifyHostController {
     this.sessionKey = host.dataset.conversationSession || sessionKey || 'empty';
     this.heroVisible = true;
     this.syncFabVisibility();
+    if (this.bgMode === 'custom' && this.enabled) {
+      this.customController?.setEmptyVisible(true, true);
+    }
     this.syncWhaleVisibility();
     this.syncMachine();
   }
@@ -379,11 +383,7 @@ class AsciifyHostController {
     if (this.bgMode === 'custom') {
       const session = this.host?.dataset.conversationSession;
       const sameSession = !session || session === this.sessionKey;
-      if (sameSession) {
-        this.customController?.dismiss(true);
-      } else {
-        this.customController?.stopImmediate();
-      }
+      this.customController?.setEmptyVisible(false, sameSession);
     }
     this.syncMachine();
   }
@@ -461,6 +461,9 @@ class AsciifyHostController {
       });
       this.customController.setComposing(this.composing);
       this.customController.setAsset(this.savedAsset);
+      if (this.heroVisible && this.enabled) {
+        this.customController.setEmptyVisible(true, true);
+      }
       return;
     }
 
@@ -520,8 +523,11 @@ class AsciifyHostController {
       return;
     }
     if (this.bgMode === 'custom') {
-      // 自定义模式存在素材（或正在消散）时隐藏原生鲸鱼，点击空态只触发用户自定义动画
-      const hideWhale = Boolean((this.heroVisible && this.savedAsset) || this.customController?.isActive);
+      // 自定义模式存在素材、开启零散星空或正在退场时隐藏原生鲸鱼
+      const hideWhale = Boolean(
+        (this.heroVisible && (this.savedAsset || this.customController?.starfieldEnabled)) ||
+          this.customController?.isActive
+      );
       this.host.toggleAttribute('data-dsh-asciify', hideWhale);
       return;
     }

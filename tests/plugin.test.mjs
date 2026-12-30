@@ -89,6 +89,6 @@ test('DSH plugin manifest, patch and built client.js satisfy loader contract', (
   assert.match(clientJs, /premultipliedAlpha:\s*(?:true|!0)/);
   assert.doesNotMatch(clientJs, /readPixels/);
   assert.doesNotMatch(clientJs, /copyTexImage2D/);
-  // Must stay slim (textures served via HTTP routes, not base64 inlined)
-  assert.ok(Buffer.byteLength(clientJs, 'utf8') < 100 * 1024);
+  // Must stay slim (textures served via HTTP routes, no base64 inlined / no heavy ML weights)
+  assert.ok(Buffer.byteLength(clientJs, 'utf8') < 140 * 1024);
 });

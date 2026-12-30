@@ -47,7 +47,11 @@ async function main() {
             );
           }
           // 构建时精简 GLSL 注释与冗余缩进（保留 #version 300 es 首行换行），进一步压缩插件体积
-          if (norm.endsWith('/src/celestial/globe.ts') || norm.endsWith('/src/custom/renderer.ts')) {
+          if (
+            norm.endsWith('/src/celestial/globe.ts') ||
+            norm.endsWith('/src/celestial/starlight.ts') ||
+            norm.endsWith('/src/custom/renderer.ts')
+          ) {
             out = out.replace(/`(#version 300 es[\s\S]*?)`/g, (_m, glsl) => {
               const compact = glsl
                 .split('\n')
@@ -55,6 +59,14 @@ async function main() {
                 .filter(Boolean)
                 .join('\n');
               return '`' + compact + '`';
+            });
+            out = out.replace(/(export const STARLIGHT_GLSL = `)([\s\S]*?)(`;)/g, (_m, head, glsl, tail) => {
+              const compact = glsl
+                .split('\n')
+                .map((line) => line.replace(/\/\/.*$/, '').trim())
+                .filter(Boolean)
+                .join('\n');
+              return head + compact + tail;
             });
           }
           if (norm.endsWith('/src/plugin/config-popover.ts') || norm.endsWith('/src/plugin/client.entry.ts')) {

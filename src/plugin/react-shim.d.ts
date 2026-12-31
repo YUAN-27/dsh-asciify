@@ -7,6 +7,7 @@ declare module 'react' {
     target: T;
   }
   const React: {
+    Fragment: unknown;
     createElement: (type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]) => unknown;
     useRef: <T>(initial: T) => RefObject<T>;
     useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => void;

@@ -5,6 +5,41 @@ const MODE_KEY = 'dsh-asciify.bg-mode';
 const ACTIVE_KEY = 'current';
 const store = typeof indexedDB !== 'undefined' ? createStore('dsh-asciify-custom-db', 'assets') : null;
 
+export type SaveAssetFailureReason = 'unavailable' | 'quota' | 'unknown';
+
+export interface SaveAssetResult {
+  readonly ok: boolean;
+  readonly reason?: SaveAssetFailureReason;
+  readonly message?: string;
+}
+
+export interface StorageUsageEstimate {
+  readonly usageBytes: number;
+  readonly quotaBytes: number;
+}
+
+export function classifyStorageError(err: unknown): SaveAssetFailureReason {
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  while (cur && typeof cur === 'object' && !seen.has(cur)) {
+    seen.add(cur);
+    const e = cur as { name?: string; code?: number; message?: string; cause?: unknown };
+    const name = typeof e.name === 'string' ? e.name : '';
+    const msg = typeof e.message === 'string' ? e.message : '';
+    if (
+      name === 'QuotaExceededError' ||
+      name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+      e.code === 22 ||
+      e.code === 1014 ||
+      /quota|storage full|disk full/i.test(msg)
+    ) {
+      return 'quota';
+    }
+    cur = e.cause;
+  }
+  return 'unknown';
+}
+
 export function readBackgroundMode(): PluginBackgroundMode {
   try {
     return window.localStorage.getItem(MODE_KEY) === 'custom' ? 'custom' : 'celestial';
@@ -35,14 +70,18 @@ export async function loadSavedCustomAsset(): Promise<BakedCustomAsset | null> {
   }
 }
 
-/** 覆写保存当前生效的紧凑 RG8 帧（自动替换旧资产，零孤儿数据） */
-export async function saveCustomAsset(asset: BakedCustomAsset): Promise<boolean> {
-  if (!store) return false;
+/** 覆写保存当前生效的紧凑 RG8 帧（自动替换旧资产，并区分 QuotaExceededError） */
+export async function saveCustomAsset(asset: BakedCustomAsset): Promise<SaveAssetResult> {
+  if (!store) {
+    return { ok: false, reason: 'unavailable', message: 'IndexedDB unavailable' };
+  }
   try {
     await set(ACTIVE_KEY, asset, store);
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    const reason = classifyStorageError(err);
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason, message };
   }
 }
 
@@ -53,5 +92,16 @@ export async function clearSavedCustomAsset(): Promise<void> {
     await del(ACTIVE_KEY, store);
   } catch {
     // Ignore deletion failure in restricted environments.
+  }
+}
+
+/** 安全查询当前源的本地存储占用与配额（用于空间不足时向用户展示） */
+export async function estimateStorageUsage(): Promise<StorageUsageEstimate | null> {
+  try {
+    const est = await navigator.storage?.estimate?.();
+    if (!est || typeof est.usage !== 'number' || typeof est.quota !== 'number') return null;
+    return { usageBytes: est.usage, quotaBytes: est.quota };
+  } catch {
+    return null;
   }
 }

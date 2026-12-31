@@ -1,6 +1,7 @@
 import { decodeCustomMediaClip, probeCustomMedia } from '../custom/gif-mp4-decoder.ts';
 import { bakeCustomAsset, matteFrameRgba } from '../custom/matting.ts';
-import { disposePreviewScratch, renderMattingPreview2d } from '../custom/renderer.ts';
+import { disposePreviewScratch, renderMattingPreview2d } from '../custom/preview-2d.ts';
+import { estimateStorageUsage, type SaveAssetResult } from '../custom/storage.ts';
 import {
   DEFAULT_CUSTOM_CONFIG,
   type BakedCustomAsset,
@@ -11,562 +12,46 @@ import {
   type MediaProbeInfo,
   type PluginBackgroundMode,
 } from '../custom/types.ts';
+import {
+  detectLocale,
+  formatBytesShort,
+  formatLocaleMessage,
+  type AsciifyLocale,
+  type LocaleKey,
+} from './i18n.ts';
+import { DialogA11yController, wireTablistKeyboard } from './popover-a11y.ts';
 
-export const POPOVER_CSS = `
-.dsh-asciify-fab {
-  position: absolute;
-  right: 16px;
-  bottom: 14px;
-  z-index: 6;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  background: rgba(19, 20, 22, 0.56);
-  color: rgba(244, 245, 247, 0.84);
-  backdrop-filter: blur(8px);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  opacity: 0.16;
-  transition: opacity 180ms ease, transform 160ms ease, background-color 160ms ease, border-color 160ms ease;
-  font-family: 'JetBrains Mono', Consolas, monospace;
-  font-size: 12px;
-  padding: 0;
-  pointer-events: auto;
-  touch-action: manipulation;
-}
-.dsh-asciify-fab:hover,
-.dsh-asciify-fab:focus-visible,
-.dsh-asciify-fab[data-open="1"] {
-  opacity: 0.94;
-  background: rgba(24, 25, 28, 0.86);
-  border-color: rgba(255, 255, 255, 0.18);
-  transform: translateY(-1px);
-}
-.dsh-asciify-fab:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px #0a0b0d, 0 0 0 4px #5e6ad2;
-}
-.dsh-asciify-fab[data-light="1"] {
-  background: rgba(255, 255, 255, 0.72);
-  border-color: rgba(15, 20, 30, 0.12);
-  color: rgba(18, 20, 24, 0.82);
-}
-
-.dsh-asciify-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 9998;
-  background: rgba(0, 0, 0, 0.52);
-  backdrop-filter: blur(4px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-}
-.dsh-asciify-panel {
-  --af-bg: #131416;
-  --af-surface: #0c0d0f;
-  --af-card: rgba(255, 255, 255, 0.022);
-  --af-elevated: #212327;
-  --af-hover: rgba(255, 255, 255, 0.055);
-  --af-border: rgba(255, 255, 255, 0.08);
-  --af-divider: rgba(255, 255, 255, 0.055);
-  --af-text: #f4f5f7;
-  --af-text-2: #9ba1ae;
-  --af-text-3: #686e7b;
-  --af-accent: #5e6ad2;
-  --af-accent-soft: rgba(94, 106, 210, 0.24);
-  --af-primary-bg: #f4f5f7;
-  --af-primary-fg: #0b0c0e;
-  --af-danger: #f06a6a;
-  --af-track: rgba(255, 255, 255, 0.12);
-  color-scheme: dark;
-  width: min(376px, calc(100vw - 32px));
-  max-height: calc(100vh - 40px);
-  overflow-y: auto;
-  overflow-x: hidden;
-  overscroll-behavior: contain;
-  border-radius: 12px;
-  box-sizing: border-box;
-  border: 1px solid var(--af-border);
-  background: var(--af-bg);
-  color: var(--af-text);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 24px 64px -12px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(0, 0, 0, 0.45);
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-  font-size: 12.5px;
-  line-height: 1.45;
-  -webkit-font-smoothing: antialiased;
-  display: flex;
-  flex-direction: column;
-}
-.dsh-asciify-panel[data-light="1"] {
-  --af-bg: #ffffff;
-  --af-surface: #f4f5f7;
-  --af-card: #fafbfc;
-  --af-elevated: #ffffff;
-  --af-hover: rgba(15, 20, 30, 0.045);
-  --af-border: rgba(15, 20, 30, 0.09);
-  --af-divider: rgba(15, 20, 30, 0.065);
-  --af-text: #121418;
-  --af-text-2: #575e6b;
-  --af-text-3: #868e9c;
-  --af-accent: #5e6ad2;
-  --af-accent-soft: rgba(94, 106, 210, 0.16);
-  --af-primary-bg: #121418;
-  --af-primary-fg: #ffffff;
-  --af-danger: #d63c3c;
-  --af-track: rgba(15, 20, 30, 0.14);
-  color-scheme: light;
-  box-shadow: 0 20px 52px -12px rgba(15, 20, 30, 0.18), 0 0 0 1px rgba(15, 20, 30, 0.04);
-}
-.dsh-asciify-panel button,
-.dsh-asciify-panel input {
-  font-family: inherit;
-  touch-action: manipulation;
-}
-.dsh-asciify-panel button:focus-visible,
-.dsh-asciify-panel input:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--af-bg), 0 0 0 3.5px var(--af-accent);
-}
-
-.dsh-af-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 12px 14px 11px;
-  border-bottom: 1px solid var(--af-divider);
-}
-.dsh-af-title-wrap {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-  min-width: 0;
-}
-.dsh-af-title {
-  margin: 0;
-  font-weight: 560;
-  font-size: 13px;
-  letter-spacing: -0.01em;
-  color: var(--af-text);
-}
-.dsh-af-brand {
-  font-family: 'JetBrains Mono', ui-monospace, Consolas, monospace;
-  font-size: 10.5px;
-  color: var(--af-text-3);
-  letter-spacing: 0.01em;
-}
-.dsh-af-close {
-  width: 24px;
-  height: 24px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--af-text-3);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  padding: 0;
-  transition: background-color 140ms ease, color 140ms ease;
-}
-.dsh-af-close:hover {
-  background: var(--af-hover);
-  color: var(--af-text);
-}
-
-.dsh-af-body {
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 11px;
-}
-
-.dsh-af-seg {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 8px;
-  background: var(--af-surface);
-  border: 1px solid var(--af-divider);
-}
-.dsh-af-seg button {
-  height: 28px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--af-text-2);
-  border-radius: 6px;
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: -0.005em;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
-}
-.dsh-af-seg button:hover:not([data-active="1"]) {
-  color: var(--af-text);
-}
-.dsh-af-seg button[data-active="1"] {
-  background: var(--af-elevated);
-  border-color: var(--af-border);
-  color: var(--af-text);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
-}
-
-.dsh-af-celestial-note {
-  padding: 12px 13px;
-  border-radius: 8px;
-  background: var(--af-card);
-  border: 1px solid var(--af-divider);
-  color: var(--af-text-2);
-  font-size: 12px;
-  line-height: 1.55;
-}
-.dsh-af-celestial-note strong {
-  display: block;
-  color: var(--af-text);
-  font-weight: 520;
-  margin-bottom: 3px;
-}
-
-.dsh-af-media-card {
-  border-radius: 8px;
-  overflow: hidden;
-  border: 1px solid var(--af-border);
-  background: var(--af-surface);
-  transition: border-color 140ms ease, box-shadow 140ms ease;
-}
-.dsh-af-media-card[data-drag="1"] {
-  border-color: var(--af-accent);
-  box-shadow: 0 0 0 2px var(--af-accent-soft);
-}
-.dsh-af-preview-wrap {
-  position: relative;
-  background: #090a0c;
-}
-.dsh-asciify-panel[data-light="1"] .dsh-af-preview-wrap {
-  background: #f7f8fa;
-}
-.dsh-af-preview {
-  display: block;
-  width: 100%;
-  height: 162px;
-}
-.dsh-af-badge {
-  position: absolute;
-  left: 8px;
-  bottom: 8px;
-  font-family: 'JetBrains Mono', ui-monospace, Consolas, monospace;
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  padding: 2px 7px;
-  border-radius: 5px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(12, 13, 16, 0.78);
-  color: #cfd4de;
-  backdrop-filter: blur(6px);
-  pointer-events: none;
-}
-.dsh-asciify-panel[data-light="1"] .dsh-af-badge {
-  border-color: rgba(15, 20, 30, 0.08);
-  background: rgba(255, 255, 255, 0.84);
-  color: #3a404c;
-}
-.dsh-af-filebar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 10px;
-  border-top: 1px solid var(--af-divider);
-  background: var(--af-bg);
-}
-.dsh-af-filename {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11.5px;
-  color: var(--af-text-2);
-}
-.dsh-af-filename[data-has="1"] {
-  color: var(--af-text);
-  font-weight: 480;
-}
-.dsh-af-upload-btn {
-  flex-shrink: 0;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid var(--af-border);
-  background: var(--af-elevated);
-  color: var(--af-text);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease;
-}
-.dsh-af-upload-btn:hover {
-  border-color: rgba(255, 255, 255, 0.16);
-  background: var(--af-hover);
-}
-.dsh-asciify-panel[data-light="1"] .dsh-af-upload-btn:hover {
-  border-color: rgba(15, 20, 30, 0.2);
-}
-
-.dsh-af-tip {
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--af-text-3);
-  margin: -3px 1px 0;
-}
-
-.dsh-af-group {
-  border-radius: 8px;
-  border: 1px solid var(--af-divider);
-  background: var(--af-card);
-  overflow: hidden;
-}
-.dsh-af-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-height: 38px;
-  padding: 6px 11px;
-  box-sizing: border-box;
-}
-.dsh-af-row + .dsh-af-row {
-  border-top: 1px solid var(--af-divider);
-}
-.dsh-af-row[hidden] {
-  display: none;
-}
-.dsh-af-row-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-.dsh-af-label {
-  font-size: 12px;
-  font-weight: 480;
-  color: var(--af-text);
-  white-space: nowrap;
-}
-.dsh-af-sub {
-  font-size: 10.5px;
-  color: var(--af-text-3);
-  white-space: nowrap;
-}
-.dsh-af-num {
-  min-width: 24px;
-  text-align: right;
-  font-family: 'JetBrains Mono', ui-monospace, Consolas, monospace;
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--af-text-2);
-}
-
-.dsh-af-mini-seg {
-  display: inline-flex;
-  align-items: center;
-  gap: 1px;
-  padding: 2px;
-  border-radius: 6px;
-  background: var(--af-surface);
-  border: 1px solid var(--af-divider);
-}
-.dsh-af-mini-seg button {
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid transparent;
-  border-radius: 4.5px;
-  background: transparent;
-  color: var(--af-text-2);
-  font-size: 11.5px;
-  font-weight: 480;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-.dsh-af-mini-seg button:hover:not([data-active="1"]) {
-  color: var(--af-text);
-}
-.dsh-af-mini-seg button[data-active="1"] {
-  background: var(--af-elevated);
-  border-color: var(--af-border);
-  color: var(--af-text);
-}
-
-.dsh-af-switch {
-  position: relative;
-  flex-shrink: 0;
-  width: 30px;
-  height: 17px;
-  padding: 0;
-  border-radius: 999px;
-  border: 1px solid var(--af-border);
-  background: var(--af-surface);
-  cursor: pointer;
-  transition: background-color 160ms ease, border-color 160ms ease, opacity 160ms ease;
-}
-.dsh-af-switch::after {
-  content: '';
-  position: absolute;
-  top: 1px;
-  left: 1px;
-  width: 13px;
-  height: 13px;
-  border-radius: 999px;
-  background: var(--af-text-2);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms ease;
-}
-.dsh-af-switch[data-active="1"] {
-  background: var(--af-accent);
-  border-color: transparent;
-}
-.dsh-af-switch[data-active="1"]::after {
-  transform: translateX(13px);
-  background: #ffffff;
-}
-.dsh-af-switch:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.dsh-af-range {
-  -webkit-appearance: none;
-  appearance: none;
-  flex: 1;
-  min-width: 80px;
-  height: 18px;
-  background: transparent;
-  cursor: pointer;
-  margin: 0;
-}
-.dsh-af-range::-webkit-slider-runnable-track {
-  height: 2px;
-  border-radius: 999px;
-  background: linear-gradient(
-    to right,
-    var(--af-accent) 0%,
-    var(--af-accent) var(--af-pct, 40%),
-    var(--af-track) var(--af-pct, 40%),
-    var(--af-track) 100%
-  );
-}
-.dsh-af-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 12px;
-  height: 12px;
-  margin-top: -5px;
-  border-radius: 999px;
-  background: #f4f5f7;
-  border: 1px solid rgba(0, 0, 0, 0.25);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
-  transition: transform 120ms ease;
-}
-.dsh-af-range:hover::-webkit-slider-thumb {
-  transform: scale(1.12);
-}
-.dsh-asciify-panel[data-light="1"] .dsh-af-range::-webkit-slider-thumb {
-  background: #ffffff;
-  border-color: rgba(15, 20, 30, 0.24);
-  box-shadow: 0 1px 3px rgba(15, 20, 30, 0.2);
-}
-
-.dsh-af-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 14px;
-  border-top: 1px solid var(--af-divider);
-  background: var(--af-surface);
-}
-.dsh-af-status {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  color: var(--af-text-3);
-}
-.dsh-af-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-.dsh-af-btn {
-  height: 28px;
-  padding: 0 11px;
-  border-radius: 6px;
-  border: 1px solid var(--af-border);
-  background: transparent;
-  color: var(--af-text-2);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, opacity 140ms ease;
-}
-.dsh-af-btn:hover:not(:disabled) {
-  background: var(--af-hover);
-  color: var(--af-text);
-}
-.dsh-af-btn-danger:hover:not(:disabled) {
-  color: var(--af-danger);
-  border-color: rgba(240, 106, 106, 0.35);
-}
-.dsh-af-btn-primary {
-  background: var(--af-primary-bg);
-  color: var(--af-primary-fg);
-  border-color: transparent;
-  font-weight: 560;
-}
-.dsh-af-btn-primary:hover:not(:disabled) {
-  background: var(--af-primary-bg);
-  color: var(--af-primary-fg);
-  opacity: 0.9;
-}
-.dsh-af-btn:disabled {
-  opacity: 0.36;
-  cursor: not-allowed;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .dsh-asciify-fab,
-  .dsh-asciify-panel * {
-    transition: none !important;
-  }
-}
-`;
+export { POPOVER_CSS } from './popover-styles.ts';
 
 export interface ConfigPopoverCallbacks {
   readonly getMode: () => PluginBackgroundMode;
   readonly getSavedAsset: () => BakedCustomAsset | null;
   readonly isLight: () => boolean;
+  readonly getLocale?: () => AsciifyLocale;
+  readonly getWebglError?: () => string | null;
   readonly onModeChange: (mode: PluginBackgroundMode) => void;
-  readonly onSaveAsset: (asset: BakedCustomAsset) => Promise<void>;
+  readonly onSaveAsset: (asset: BakedCustomAsset) => Promise<SaveAssetResult | void>;
   readonly onClearAsset: () => Promise<void>;
   readonly onClose?: () => void;
 }
 
-const MATTING_MODES: ReadonlyArray<{ id: CustomMattingMode; label: string }> = [
-  { id: 'auto', label: '自动' },
-  { id: 'chroma', label: '绿幕' },
-  { id: 'eyedropper', label: '吸色' },
-  { id: 'none', label: '关闭' },
+const MATTING_MODES: ReadonlyArray<{ id: CustomMattingMode; key: LocaleKey }> = [
+  { id: 'auto', key: 'matteAuto' },
+  { id: 'chroma', key: 'matteChroma' },
+  { id: 'eyedropper', key: 'matteEyedropper' },
+  { id: 'none', key: 'matteNone' },
 ];
+
+function dom<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
 
 function syncRangePct(input: HTMLInputElement): void {
   const min = Number(input.min || 0);
@@ -594,20 +79,24 @@ function createCloseSvg(): SVGSVGElement {
 }
 
 /**
- * Linear 风格极简现代配置弹层（零 React 依赖，遵循 Web Interface Guidelines 无障碍与交互规范）：
+ * Linear 风格极简现代配置弹层（零 React 依赖，遵循 WAI-ARIA 模态与双语文案规范）：
  * - 互斥切换「地球 / 月球」与「自定义动画」
- * - 一体化媒体预览卡片（支持拖拽与点击更换），结构化细线设置项
- * - 星空顶背景与星尘汇聚采用独立开关，保存后立即释放临时 RGB 缓冲
+ * - 完整 Focus Trap、自动聚焦、关闭恢复焦点、背景滚动锁定与 inert 隔离
+ * - 全量 zh / en 国际化，区分 QuotaExceededError 并展示本地存储占用与清理入口
  */
 export class AsciifyConfigPopover {
   private readonly cb: ConfigPopoverCallbacks;
+  private readonly a11y = new DialogA11yController();
+
   private backdrop: HTMLDivElement | null = null;
   private previewCanvas: HTMLCanvasElement | null = null;
   private previewRect = { drawX: 0, drawY: 0, drawW: 1, drawH: 1 };
   private statusEl: HTMLDivElement | null = null;
   private badgeEl: HTMLDivElement | null = null;
   private fileNameEl: HTMLSpanElement | null = null;
+  private storageInfoEl: HTMLDivElement | null = null;
   private uploadBtn: HTMLButtonElement | null = null;
+  private clearBtn: HTMLButtonElement | null = null;
   private saveBtn: HTMLButtonElement | null = null;
   private customBody: HTMLDivElement | null = null;
   private celestialNote: HTMLDivElement | null = null;
@@ -634,6 +123,14 @@ export class AsciifyConfigPopover {
     return this.backdrop !== null;
   }
 
+  private locale(): AsciifyLocale {
+    return this.cb.getLocale ? this.cb.getLocale() : detectLocale();
+  }
+
+  private t(key: LocaleKey, params?: Record<string, string | number>): string {
+    return formatLocaleMessage(this.locale(), key, params);
+  }
+
   open(): void {
     if (this.backdrop) return;
     this.mode = this.cb.getMode();
@@ -641,14 +138,13 @@ export class AsciifyConfigPopover {
     this.config = cloneConfig(saved?.config ?? DEFAULT_CUSTOM_CONFIG);
 
     const light = this.cb.isLight();
-    const backdrop = document.createElement('div');
-    backdrop.className = 'dsh-asciify-backdrop';
+    const backdrop = dom('div', 'dsh-asciify-backdrop');
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) this.close();
     });
 
-    const panel = document.createElement('div');
-    panel.className = 'dsh-asciify-panel';
+    const panel = dom('div', 'dsh-asciify-panel');
+    panel.tabIndex = -1;
     panel.setAttribute('role', 'dialog');
     panel.setAttribute('aria-modal', 'true');
     panel.setAttribute('aria-labelledby', 'dsh-af-dialog-title');
@@ -656,79 +152,82 @@ export class AsciifyConfigPopover {
     panel.addEventListener('click', (e) => e.stopPropagation());
 
     // 1. 顶部标题栏
-    const head = document.createElement('div');
-    head.className = 'dsh-af-head';
-    const titleWrap = document.createElement('div');
-    titleWrap.className = 'dsh-af-title-wrap';
-    const title = document.createElement('h2');
+    const head = dom('div', 'dsh-af-head');
+    const titleWrap = dom('div', 'dsh-af-title-wrap');
+    const title = dom('h2', 'dsh-af-title', this.t('dialogTitle'));
     title.id = 'dsh-af-dialog-title';
-    title.className = 'dsh-af-title';
-    title.textContent = '空态背景';
-    const brand = document.createElement('span');
-    brand.className = 'dsh-af-brand';
+    const brand = dom('span', 'dsh-af-brand', 'DSH Asciify');
     brand.setAttribute('translate', 'no');
-    brand.textContent = 'DSH Asciify';
     titleWrap.append(title, brand);
 
-    const closeBtn = document.createElement('button');
+    const closeBtn = dom('button', 'dsh-af-close');
     closeBtn.type = 'button';
-    closeBtn.className = 'dsh-af-close';
-    closeBtn.setAttribute('aria-label', '关闭设置');
+    closeBtn.setAttribute('aria-label', this.t('closeDialog'));
     closeBtn.append(createCloseSvg());
     closeBtn.addEventListener('click', () => this.close());
     head.append(titleWrap, closeBtn);
 
     // 2. 内容主体
-    const body = document.createElement('div');
-    body.className = 'dsh-af-body';
+    const body = dom('div', 'dsh-af-body');
 
-    // 模式切换分段器
-    const seg = document.createElement('div');
-    seg.className = 'dsh-af-seg';
+    const webglErr = this.cb.getWebglError?.();
+    if (webglErr) {
+      const warnBanner = dom('div', 'dsh-af-warn-banner', webglErr);
+      warnBanner.setAttribute('role', 'status');
+      body.append(warnBanner);
+    }
+
+    // 模式切换分段器（完整 WAI-ARIA tablist + tab + tabpanel）
+    const seg = dom('div', 'dsh-af-seg');
     seg.setAttribute('role', 'tablist');
-    seg.setAttribute('aria-label', '空态背景模式');
-    const btnCelestial = document.createElement('button');
+    seg.setAttribute('aria-label', this.t('modeGroupLabel'));
+
+    const btnCelestial = dom('button', undefined, this.t('tabCelestial'));
+    btnCelestial.id = 'dsh-af-tab-celestial';
     btnCelestial.type = 'button';
     btnCelestial.setAttribute('role', 'tab');
-    btnCelestial.textContent = '地球 / 月球';
-    const btnCustom = document.createElement('button');
+    btnCelestial.setAttribute('aria-controls', 'dsh-af-panel-celestial');
+
+    const btnCustom = dom('button', undefined, this.t('tabCustom'));
+    btnCustom.id = 'dsh-af-tab-custom';
     btnCustom.type = 'button';
     btnCustom.setAttribute('role', 'tab');
-    btnCustom.textContent = '自定义动画';
+    btnCustom.setAttribute('aria-controls', 'dsh-af-panel-custom');
     seg.append(btnCelestial, btnCustom);
 
     // 星体模式精简说明
-    const celestialNote = document.createElement('div');
-    celestialNote.className = 'dsh-af-celestial-note';
-    const noteHeading = document.createElement('strong');
-    noteHeading.textContent = '星空顶 · 拟真地球与月球';
-    const noteBody = document.createElement('span');
-    noteBody.textContent = '点击地球或月球本体平滑切换近景与高空巡航；发送消息后自动释放显存。';
-    celestialNote.append(noteHeading, noteBody);
+    const celestialNote = dom('div', 'dsh-af-celestial-note');
+    celestialNote.id = 'dsh-af-panel-celestial';
+    celestialNote.setAttribute('role', 'tabpanel');
+    celestialNote.setAttribute('aria-labelledby', 'dsh-af-tab-celestial');
+    celestialNote.append(
+      dom('strong', undefined, this.t('celestialHeading')),
+      dom('span', undefined, this.t('celestialDesc'))
+    );
     this.celestialNote = celestialNote;
 
     // 自定义动画主体区
-    const customBody = document.createElement('div');
+    const customBody = dom('div');
+    customBody.id = 'dsh-af-panel-custom';
+    customBody.setAttribute('role', 'tabpanel');
+    customBody.setAttribute('aria-labelledby', 'dsh-af-tab-custom');
     customBody.style.display = 'flex';
     customBody.style.flexDirection = 'column';
     customBody.style.gap = '10px';
     this.customBody = customBody;
 
-    // 隐藏文件选择器
-    const fileInput = document.createElement('input');
+    const fileInput = dom('input');
     fileInput.type = 'file';
     fileInput.accept = 'video/mp4,video/webm,image/gif,.mp4,.webm,.gif';
     fileInput.hidden = true;
-    fileInput.setAttribute('aria-label', '上传自定义 MP4 或 GIF 素材');
+    fileInput.setAttribute('aria-label', this.t('uploadInputLabel'));
     fileInput.addEventListener('change', () => {
       const f = fileInput.files?.[0];
       if (f) void this.handleFileSelected(f);
       fileInput.value = '';
     });
 
-    // 一体化媒体预览卡片（支持直接拖入替换）
-    const mediaCard = document.createElement('div');
-    mediaCard.className = 'dsh-af-media-card';
+    const mediaCard = dom('div', 'dsh-af-media-card');
     mediaCard.addEventListener('dragover', (e) => {
       e.preventDefault();
       mediaCard.dataset.drag = '1';
@@ -745,73 +244,62 @@ export class AsciifyConfigPopover {
       if (f) void this.handleFileSelected(f);
     });
 
-    const previewWrap = document.createElement('div');
-    previewWrap.className = 'dsh-af-preview-wrap';
-    const previewCanvas = document.createElement('canvas');
-    previewCanvas.className = 'dsh-af-preview';
+    const previewWrap = dom('div', 'dsh-af-preview-wrap');
+    const previewCanvas = dom('canvas', 'dsh-af-preview');
     previewCanvas.addEventListener('click', (e) => this.handlePreviewClick(e));
-    const badgeEl = document.createElement('div');
-    badgeEl.className = 'dsh-af-badge';
-    badgeEl.textContent = saved
-      ? `${saved.width}×${saved.height} · ${(saved.byteLength / 1024 / 1024).toFixed(2)}\u00A0MB`
-      : '暂无素材';
+    const badgeEl = dom(
+      'div',
+      'dsh-af-badge',
+      saved
+        ? `${saved.width}×${saved.height} · ${(saved.byteLength / 1024 / 1024).toFixed(2)}\u00A0MB`
+        : this.t('noAsset')
+    );
     previewWrap.append(previewCanvas, badgeEl);
     this.previewCanvas = previewCanvas;
     this.badgeEl = badgeEl;
 
-    const fileBar = document.createElement('div');
-    fileBar.className = 'dsh-af-filebar';
-    const fileNameEl = document.createElement('span');
-    fileNameEl.className = 'dsh-af-filename';
+    const fileBar = dom('div', 'dsh-af-filebar');
+    const fileNameEl = dom('span', 'dsh-af-filename', saved ? saved.name : this.t('dropOrSelect'));
     fileNameEl.dataset.has = saved ? '1' : '0';
     fileNameEl.title = saved ? saved.name : '';
-    fileNameEl.textContent = saved ? saved.name : '拖入或选择 MP4 / GIF';
     this.fileNameEl = fileNameEl;
 
-    const uploadBtn = document.createElement('button');
+    const uploadBtn = dom('button', 'dsh-af-upload-btn', saved ? this.t('replaceFile') : this.t('selectFile'));
     uploadBtn.type = 'button';
-    uploadBtn.className = 'dsh-af-upload-btn';
-    uploadBtn.textContent = saved ? '更换' : '选择文件';
     uploadBtn.addEventListener('click', () => fileInput.click());
     this.uploadBtn = uploadBtn;
 
     fileBar.append(fileNameEl, uploadBtn);
     mediaCard.append(previewWrap, fileBar);
 
-    const tipEl = document.createElement('div');
-    tipEl.className = 'dsh-af-tip';
-    tipEl.textContent =
-      '建议单一主体 + 纯色 / 绿幕 / 透明底素材；复杂实景可先用 unscreen.com 或让 AI 用 RobustVideoMatting / rembg 预抠。';
+    const tipEl = dom('div', 'dsh-af-tip', this.t('mattingTip'));
 
-    // 结构化属性分组卡片（Linear 1px 细线分隔）
-    const group = document.createElement('div');
-    group.className = 'dsh-af-group';
+    const storageInfoEl = dom('div', 'dsh-af-storage');
+    storageInfoEl.hidden = !saved;
+    this.storageInfoEl = storageInfoEl;
+    if (saved) void this.refreshStorageFootprint(saved.byteLength);
+
+    // 结构化属性分组卡片
+    const group = dom('div', 'dsh-af-group');
 
     // 条件行：超长视频截取起点
-    const trimRow = document.createElement('div');
-    trimRow.className = 'dsh-af-row';
+    const trimRow = dom('div', 'dsh-af-row');
     trimRow.hidden = true;
-    const trimLbl = document.createElement('label');
-    trimLbl.className = 'dsh-af-label';
+    const trimLbl = dom('label', 'dsh-af-label', this.t('trimStart'));
     trimLbl.htmlFor = 'dsh-af-trim';
-    trimLbl.textContent = '截取起点';
-    const trimStartInput = document.createElement('input');
+    const trimStartInput = dom('input', 'dsh-af-range');
     trimStartInput.id = 'dsh-af-trim';
     trimStartInput.type = 'range';
-    trimStartInput.className = 'dsh-af-range';
     trimStartInput.min = '0';
     trimStartInput.max = '10';
     trimStartInput.step = '0.2';
     trimStartInput.value = String(this.config.clipStartSec);
     syncRangePct(trimStartInput);
-    const trimStartVal = document.createElement('span');
-    trimStartVal.className = 'dsh-af-num';
-    trimStartVal.textContent = `${this.config.clipStartSec.toFixed(1)}s`;
+    const trimStartVal = dom('span', 'dsh-af-num', `${this.config.clipStartSec.toFixed(1)}s`);
     trimStartInput.addEventListener('input', () => {
       this.config.clipStartSec = Number(trimStartInput.value);
       syncRangePct(trimStartInput);
-      const dur = this.probeInfo?.durationSec;
-      trimStartVal.textContent = dur ? `${this.config.clipStartSec.toFixed(1)}s` : `${this.config.clipStartSec.toFixed(1)}s`;
+      trimStartVal.textContent = `${this.config.clipStartSec.toFixed(1)}s`;
     });
     trimStartInput.addEventListener('change', () => {
       void this.redecodeCurrentClip();
@@ -822,22 +310,18 @@ export class AsciifyConfigPopover {
     this.trimStartVal = trimStartVal;
 
     // 行 1：画面风格
-    const styleRow = document.createElement('div');
-    styleRow.className = 'dsh-af-row';
-    const styleLbl = document.createElement('span');
-    styleLbl.className = 'dsh-af-label';
-    styleLbl.textContent = '画面风格';
-    const styleSeg = document.createElement('div');
-    styleSeg.className = 'dsh-af-mini-seg';
-    const styleEntries: ReadonlyArray<{ id: CustomRenderStyle; label: string }> = [
-      { id: 'ascii', label: 'ASCII 字符' },
-      { id: 'dot-matrix', label: '细腻点阵' },
+    const styleRow = dom('div', 'dsh-af-row');
+    const styleSeg = dom('div', 'dsh-af-mini-seg');
+    styleSeg.setAttribute('role', 'group');
+    styleSeg.setAttribute('aria-label', this.t('renderStyle'));
+    const styleEntries: ReadonlyArray<{ id: CustomRenderStyle; key: LocaleKey }> = [
+      { id: 'ascii', key: 'styleAscii' },
+      { id: 'dot-matrix', key: 'styleDot' },
     ];
     const styleBtns: HTMLButtonElement[] = [];
     for (const s of styleEntries) {
-      const b = document.createElement('button');
+      const b = dom('button', undefined, this.t(s.key));
       b.type = 'button';
-      b.textContent = s.label;
       b.dataset.active = this.config.style === s.id ? '1' : '0';
       b.setAttribute('aria-pressed', this.config.style === s.id ? 'true' : 'false');
       b.addEventListener('click', () => {
@@ -852,21 +336,17 @@ export class AsciifyConfigPopover {
       styleBtns.push(b);
       styleSeg.append(b);
     }
-    styleRow.append(styleLbl, styleSeg);
+    styleRow.append(dom('span', 'dsh-af-label', this.t('renderStyle')), styleSeg);
 
     // 行 2：智能抠像
-    const matteRow = document.createElement('div');
-    matteRow.className = 'dsh-af-row';
-    const matteLbl = document.createElement('span');
-    matteLbl.className = 'dsh-af-label';
-    matteLbl.textContent = '智能抠像';
-    const matteSeg = document.createElement('div');
-    matteSeg.className = 'dsh-af-mini-seg';
+    const matteRow = dom('div', 'dsh-af-row');
+    const matteSeg = dom('div', 'dsh-af-mini-seg');
+    matteSeg.setAttribute('role', 'group');
+    matteSeg.setAttribute('aria-label', this.t('mattingLabel'));
     const matteBtns: HTMLButtonElement[] = [];
     for (const m of MATTING_MODES) {
-      const b = document.createElement('button');
+      const b = dom('button', undefined, this.t(m.key));
       b.type = 'button';
-      b.textContent = m.label;
       b.dataset.active = this.config.matting.mode === m.id ? '1' : '0';
       b.setAttribute('aria-pressed', this.config.matting.mode === m.id ? 'true' : 'false');
       b.addEventListener('click', () => {
@@ -879,33 +359,27 @@ export class AsciifyConfigPopover {
         if (this.previewCanvas) {
           this.previewCanvas.style.cursor = m.id === 'eyedropper' ? 'crosshair' : 'default';
         }
-        this.setStatus(m.id === 'eyedropper' ? '点击预览图中背景区域吸取颜色' : '');
+        this.setStatus(m.id === 'eyedropper' ? this.t('statusEyedropperHint') : '');
         this.drawPreviewFrame();
       });
       matteBtns.push(b);
       matteSeg.append(b);
     }
-    matteRow.append(matteLbl, matteSeg);
+    matteRow.append(dom('span', 'dsh-af-label', this.t('mattingLabel')), matteSeg);
 
-    // 行 3：抠像强度（自定义极细线性滑块）
-    const tolRow = document.createElement('div');
-    tolRow.className = 'dsh-af-row';
-    const tolLbl = document.createElement('label');
-    tolLbl.className = 'dsh-af-label';
+    // 行 3：抠像强度
+    const tolRow = dom('div', 'dsh-af-row');
+    const tolLbl = dom('label', 'dsh-af-label', this.t('mattingStrength'));
     tolLbl.htmlFor = 'dsh-af-tol';
-    tolLbl.textContent = '抠像强度';
-    const tolInput = document.createElement('input');
+    const tolInput = dom('input', 'dsh-af-range');
     tolInput.id = 'dsh-af-tol';
     tolInput.type = 'range';
-    tolInput.className = 'dsh-af-range';
     tolInput.min = '0';
     tolInput.max = '100';
     tolInput.step = '1';
     tolInput.value = String(this.config.matting.tolerance);
     syncRangePct(tolInput);
-    const tolVal = document.createElement('span');
-    tolVal.className = 'dsh-af-num';
-    tolVal.textContent = String(this.config.matting.tolerance);
+    const tolVal = dom('span', 'dsh-af-num', String(this.config.matting.tolerance));
     tolInput.addEventListener('input', () => {
       this.config.matting.tolerance = Number(tolInput.value);
       syncRangePct(tolInput);
@@ -914,48 +388,32 @@ export class AsciifyConfigPopover {
     });
     tolRow.append(tolLbl, tolInput, tolVal);
 
-    // 行 4：零散星空（星空顶背景开关，默认开启）
-    const starRow = document.createElement('div');
-    starRow.className = 'dsh-af-row';
-    const starMeta = document.createElement('div');
-    starMeta.className = 'dsh-af-row-meta';
-    const starLbl = document.createElement('label');
-    starLbl.className = 'dsh-af-label';
+    // 行 4：星空顶背景开关
+    const starRow = dom('div', 'dsh-af-row');
+    const starMeta = dom('div', 'dsh-af-row-meta');
+    const starLbl = dom('label', 'dsh-af-label', this.t('starfieldLabel'));
     starLbl.htmlFor = 'dsh-af-starfield';
-    starLbl.textContent = '星空顶背景';
-    const starSub = document.createElement('span');
-    starSub.className = 'dsh-af-sub';
-    starSub.textContent = '静默时柔和微光呼吸，播放时隐入纯黑';
-    starMeta.append(starLbl, starSub);
+    starMeta.append(starLbl, dom('span', 'dsh-af-sub', this.t('starfieldSub')));
 
-    const starSwitch = document.createElement('button');
+    const starSwitch = dom('button', 'dsh-af-switch');
     starSwitch.id = 'dsh-af-starfield';
     starSwitch.type = 'button';
-    starSwitch.className = 'dsh-af-switch';
     starSwitch.setAttribute('role', 'switch');
-    starSwitch.setAttribute('aria-label', '零散星空');
+    starSwitch.setAttribute('aria-label', this.t('starfieldAria'));
     starRow.append(starMeta, starSwitch);
 
-    // 行 5：星尘汇聚（可选开关，默认关闭，依赖星空顶背景）
-    const gatherRow = document.createElement('div');
-    gatherRow.className = 'dsh-af-row';
-    const gatherMeta = document.createElement('div');
-    gatherMeta.className = 'dsh-af-row-meta';
-    const gatherLbl = document.createElement('label');
-    gatherLbl.className = 'dsh-af-label';
+    // 行 5：星尘汇聚开关
+    const gatherRow = dom('div', 'dsh-af-row');
+    const gatherMeta = dom('div', 'dsh-af-row-meta');
+    const gatherLbl = dom('label', 'dsh-af-label', this.t('starGatherLabel'));
     gatherLbl.htmlFor = 'dsh-af-gather';
-    gatherLbl.textContent = '星尘汇聚';
-    const gatherSub = document.createElement('span');
-    gatherSub.className = 'dsh-af-sub';
-    gatherSub.textContent = '四面汇聚成形，由外向内散回星空';
-    gatherMeta.append(gatherLbl, gatherSub);
+    gatherMeta.append(gatherLbl, dom('span', 'dsh-af-sub', this.t('starGatherSub')));
 
-    const gatherSwitch = document.createElement('button');
+    const gatherSwitch = dom('button', 'dsh-af-switch');
     gatherSwitch.id = 'dsh-af-gather';
     gatherSwitch.type = 'button';
-    gatherSwitch.className = 'dsh-af-switch';
     gatherSwitch.setAttribute('role', 'switch');
-    gatherSwitch.setAttribute('aria-label', '星尘汇聚');
+    gatherSwitch.setAttribute('aria-label', this.t('starGatherAria'));
     gatherRow.append(gatherMeta, gatherSwitch);
 
     const syncSwitches = () => {
@@ -981,47 +439,42 @@ export class AsciifyConfigPopover {
     syncSwitches();
 
     group.append(trimRow, styleRow, matteRow, tolRow, starRow, gatherRow);
-    customBody.append(fileInput, mediaCard, tipEl, group);
+    customBody.append(fileInput, mediaCard, tipEl, storageInfoEl, group);
 
     body.append(seg, celestialNote, customBody);
 
     // 3. 底部操作栏
-    const foot = document.createElement('div');
-    foot.className = 'dsh-af-foot';
+    const foot = dom('div', 'dsh-af-foot');
     this.footerEl = foot;
 
-    const statusEl = document.createElement('div');
-    statusEl.className = 'dsh-af-status';
+    const statusEl = dom('div', 'dsh-af-status');
     statusEl.setAttribute('aria-live', 'polite');
     this.statusEl = statusEl;
 
-    const actions = document.createElement('div');
-    actions.className = 'dsh-af-actions';
-    const clearBtn = document.createElement('button');
+    const actions = dom('div', 'dsh-af-actions');
+    const clearBtn = dom('button', 'dsh-af-btn dsh-af-btn-danger', this.t('clearBtn'));
     clearBtn.type = 'button';
-    clearBtn.className = 'dsh-af-btn dsh-af-btn-danger';
-    clearBtn.textContent = '清空';
     clearBtn.hidden = !saved;
+    this.clearBtn = clearBtn;
     clearBtn.addEventListener('click', async () => {
       await this.cb.onClearAsset();
       this.pendingFile = null;
       this.decodedClip = null;
       clearBtn.hidden = true;
+      if (this.storageInfoEl) this.storageInfoEl.hidden = true;
       if (this.fileNameEl) {
         this.fileNameEl.dataset.has = '0';
         this.fileNameEl.title = '';
-        this.fileNameEl.textContent = '拖入或选择 MP4 / GIF';
+        this.fileNameEl.textContent = this.t('dropOrSelect');
       }
-      if (this.uploadBtn) this.uploadBtn.textContent = '选择文件';
+      if (this.uploadBtn) this.uploadBtn.textContent = this.t('selectFile');
       if (this.saveBtn) this.saveBtn.disabled = true;
-      this.setStatus('已清空素材');
+      this.setStatus(this.t('statusCleared'));
       this.drawPreviewFrame();
     });
 
-    const saveBtn = document.createElement('button');
+    const saveBtn = dom('button', 'dsh-af-btn dsh-af-btn-primary', this.t('applyBtn'));
     saveBtn.type = 'button';
-    saveBtn.className = 'dsh-af-btn dsh-af-btn-primary';
-    saveBtn.textContent = '应用并预览';
     saveBtn.disabled = !saved && !this.decodedClip;
     saveBtn.addEventListener('click', () => void this.handleApply());
     this.saveBtn = saveBtn;
@@ -1033,11 +486,23 @@ export class AsciifyConfigPopover {
       const isCustom = this.mode === 'custom';
       btnCelestial.dataset.active = isCustom ? '0' : '1';
       btnCelestial.setAttribute('aria-selected', isCustom ? 'false' : 'true');
+      btnCelestial.tabIndex = isCustom ? -1 : 0;
       btnCustom.dataset.active = isCustom ? '1' : '0';
       btnCustom.setAttribute('aria-selected', isCustom ? 'true' : 'false');
-      if (this.customBody) this.customBody.style.display = isCustom ? 'flex' : 'none';
-      if (this.celestialNote) this.celestialNote.style.display = isCustom ? 'none' : 'block';
-      if (this.footerEl) this.footerEl.style.display = isCustom ? 'flex' : 'none';
+      btnCustom.tabIndex = isCustom ? 0 : -1;
+
+      if (this.customBody) {
+        this.customBody.style.display = isCustom ? 'flex' : 'none';
+        this.customBody.hidden = !isCustom;
+      }
+      if (this.celestialNote) {
+        this.celestialNote.style.display = isCustom ? 'none' : 'block';
+        this.celestialNote.hidden = isCustom;
+      }
+      if (this.footerEl) {
+        this.footerEl.style.display = isCustom ? 'flex' : 'none';
+        this.footerEl.hidden = !isCustom;
+      }
       if (isCustom) {
         this.startPreviewLoop();
         this.drawPreviewFrame();
@@ -1046,15 +511,16 @@ export class AsciifyConfigPopover {
       }
     };
 
-    btnCelestial.addEventListener('click', () => {
-      this.mode = 'celestial';
-      this.cb.onModeChange('celestial');
+    const selectMode = (next: PluginBackgroundMode) => {
+      this.mode = next;
+      this.cb.onModeChange(next);
       syncModeButtons();
-    });
-    btnCustom.addEventListener('click', () => {
-      this.mode = 'custom';
-      this.cb.onModeChange('custom');
-      syncModeButtons();
+    };
+
+    btnCelestial.addEventListener('click', () => selectMode('celestial'));
+    btnCustom.addEventListener('click', () => selectMode('custom'));
+    wireTablistKeyboard(seg, [btnCelestial, btnCustom], (index) => {
+      selectMode(index === 0 ? 'celestial' : 'custom');
     });
 
     panel.append(head, body, foot);
@@ -1062,27 +528,33 @@ export class AsciifyConfigPopover {
     document.body.append(backdrop);
     this.backdrop = backdrop;
 
-    window.addEventListener('keydown', this.onKeyDown);
     syncModeButtons();
+    window.addEventListener('keydown', this.onKeyDown);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+    this.a11y.activate(backdrop, panel, this.mode === 'custom' ? btnCustom : btnCelestial);
   }
 
   close(): void {
+    if (!this.backdrop) return;
     this.decodeAbort?.abort();
     this.decodeAbort = null;
     this.stopPreviewLoop();
     window.removeEventListener('keydown', this.onKeyDown);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
     if (this.previewCanvas) {
       this.previewCanvas.width = 0;
       this.previewCanvas.height = 0;
     }
     disposePreviewScratch();
-    this.backdrop?.remove();
+    this.backdrop.remove();
     this.backdrop = null;
     this.previewCanvas = null;
     this.statusEl = null;
     this.badgeEl = null;
     this.fileNameEl = null;
+    this.storageInfoEl = null;
     this.uploadBtn = null;
+    this.clearBtn = null;
     this.saveBtn = null;
     this.customBody = null;
     this.celestialNote = null;
@@ -1093,18 +565,49 @@ export class AsciifyConfigPopover {
     this.pendingFile = null;
     this.probeInfo = null;
     this.decodedClip = null;
+    this.a11y.deactivate();
     this.cb.onClose?.();
   }
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape') this.close();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      this.close();
+      return;
+    }
+    this.a11y.handleTabKey(e);
   };
 
-  private setStatus(msg: string): void {
+  private readonly onVisibilityChange = (): void => {
+    if (!this.backdrop) return;
+    if (document.visibilityState !== 'visible') {
+      this.stopPreviewLoop();
+    } else if (this.mode === 'custom') {
+      this.startPreviewLoop();
+    }
+  };
+
+  private setStatus(msg: string, tone: 'normal' | 'warn' = 'normal'): void {
     if (this.statusEl) {
       this.statusEl.textContent = msg;
       this.statusEl.title = msg;
+      this.statusEl.dataset.tone = tone;
     }
+  }
+
+  private async refreshStorageFootprint(assetByteLength: number): Promise<void> {
+    if (!this.storageInfoEl) return;
+    const assetMb = (assetByteLength / 1024 / 1024).toFixed(2);
+    this.storageInfoEl.hidden = false;
+    this.storageInfoEl.textContent = this.t('storageFootprint', { asset: assetMb });
+
+    const est = await estimateStorageUsage();
+    if (!this.storageInfoEl || !est || est.quotaBytes <= 0) return;
+    this.storageInfoEl.textContent = this.t('storageFootprintWithQuota', {
+      asset: assetMb,
+      used: formatBytesShort(est.usageBytes),
+      quota: formatBytesShort(est.quotaBytes),
+    });
   }
 
   private syncTrimRange(): void {
@@ -1133,7 +636,7 @@ export class AsciifyConfigPopover {
     this.decodeAbort = ac;
     this.busy = true;
     if (this.saveBtn) this.saveBtn.disabled = true;
-    this.setStatus(`正在读取 ${file.name}…`);
+    this.setStatus(this.t('statusReading', { name: file.name }));
 
     try {
       const info = await probeCustomMedia(file, ac.signal);
@@ -1145,14 +648,14 @@ export class AsciifyConfigPopover {
         this.fileNameEl.title = file.name;
         this.fileNameEl.textContent = file.name;
       }
-      if (this.uploadBtn) this.uploadBtn.textContent = '更换';
+      if (this.uploadBtn) this.uploadBtn.textContent = this.t('replaceFile');
       this.config.clipDurationSec = Math.min(5, Math.max(0.5, info.durationSec));
       this.config.clipStartSec = 0;
       this.syncTrimRange();
       await this.redecodeCurrentClip();
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
-        this.setStatus((err as Error)?.message || '读取素材失败');
+        this.setStatus((err as Error)?.message || this.t('statusReadFailed'), 'warn');
       }
     } finally {
       this.busy = false;
@@ -1167,7 +670,7 @@ export class AsciifyConfigPopover {
     this.decodeAbort = ac;
     this.busy = true;
     if (this.saveBtn) this.saveBtn.disabled = true;
-    this.setStatus('正在抽帧并生成预览…');
+    this.setStatus(this.t('statusDecoding'));
 
     try {
       const clip = await decodeCustomMediaClip(this.pendingFile, {
@@ -1175,18 +678,18 @@ export class AsciifyConfigPopover {
         clipDurationSec: this.config.clipDurationSec,
         signal: ac.signal,
         onProgress: (cur, total) => {
-          this.setStatus(`正在解码 ${cur}/${total} 帧…`);
+          this.setStatus(this.t('statusDecodingProgress', { cur, total }));
         },
       });
       if (ac.signal.aborted) return;
       this.decodedClip = clip;
       this.previewIdx = 0;
-      this.setStatus(`就绪 · ${clip.width}×${clip.height} · ${clip.frames.length} 帧`);
+      this.setStatus(this.t('statusReady', { w: clip.width, h: clip.height, frames: clip.frames.length }));
       this.drawPreviewFrame();
       this.startPreviewLoop();
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
-        this.setStatus((err as Error)?.message || '抽帧失败');
+        this.setStatus((err as Error)?.message || this.t('statusDecodeFailed'), 'warn');
       }
     } finally {
       this.busy = false;
@@ -1208,7 +711,7 @@ export class AsciifyConfigPopover {
     const p = (sy * frame.width + sx) * 4;
     const rgb: readonly [number, number, number] = [frame.rgba[p], frame.rgba[p + 1], frame.rgba[p + 2]];
     this.config.matting.pickedRgb = rgb;
-    this.setStatus(`已吸色 RGB(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`);
+    this.setStatus(this.t('statusPicked', { r: rgb[0], g: rgb[1], b: rgb[2] }));
     this.drawPreviewFrame();
   }
 
@@ -1230,19 +733,19 @@ export class AsciifyConfigPopover {
         this.config.matting.mode === 'eyedropper'
       );
       if (this.badgeEl) {
-        const stratLabel =
+        const stratKey: LocaleKey =
           res.strategy === 'native-alpha'
-            ? '原生透明'
+            ? 'stratNativeAlpha'
             : res.strategy === 'chroma-green'
-              ? '专业绿幕'
+              ? 'stratChromaGreen'
               : res.strategy === 'chroma-blue'
-                ? '专业蓝幕'
+                ? 'stratChromaBlue'
                 : res.strategy === 'solid-backdrop'
-                  ? '纯色抠像'
+                  ? 'stratSolidBackdrop'
                   : res.strategy === 'none'
-                    ? '原画柔边'
-                    : '吸色抠像';
-        this.badgeEl.textContent = `${stratLabel} · ${Math.round(res.fgRatio * 100)}%`;
+                    ? 'stratNone'
+                    : 'stratEyedropper';
+        this.badgeEl.textContent = `${this.t(stratKey)} · ${Math.round(res.fgRatio * 100)}%`;
       }
       return;
     }
@@ -1267,7 +770,8 @@ export class AsciifyConfigPopover {
     }
 
     // 空态极简预览画布
-    const ctx = this.previewCanvas.getContext('2d')!;
+    const ctx = this.previewCanvas.getContext('2d');
+    if (!ctx) return;
     const cssW = this.previewCanvas.clientWidth || 346;
     const cssH = this.previewCanvas.clientHeight || 162;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1286,13 +790,16 @@ export class AsciifyConfigPopover {
     ctx.font = "12px 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('拖入 MP4 或 GIF 实时预览抠像效果', cssW * 0.5, cssH * 0.5);
+    ctx.fillText(this.t('emptyPreviewText'), cssW * 0.5, cssH * 0.5);
   }
 
   private startPreviewLoop(): void {
-    if (this.previewTimer !== null) return;
+    if (this.previewTimer !== null || document.visibilityState !== 'visible') return;
     this.previewTimer = window.setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || document.visibilityState !== 'visible') {
+        this.stopPreviewLoop();
+        return;
+      }
       const count = this.decodedClip?.frames.length ?? this.cb.getSavedAsset()?.frameCount ?? 0;
       if (count > 1) {
         this.previewIdx = (this.previewIdx + 1) % count;
@@ -1314,27 +821,37 @@ export class AsciifyConfigPopover {
     if (this.saveBtn) this.saveBtn.disabled = true;
 
     try {
+      let target: BakedCustomAsset | null = null;
       if (this.decodedClip) {
-        this.setStatus('正在烘焙轻量帧并保存…');
-        const baked = bakeCustomAsset(this.decodedClip, this.config);
-        await this.cb.onSaveAsset(baked);
-        this.cb.onModeChange('custom');
-        this.close();
+        this.setStatus(this.t('statusBaking'));
+        target = bakeCustomAsset(this.decodedClip, this.config);
+      } else {
+        const saved = this.cb.getSavedAsset();
+        if (saved) {
+          target = { ...saved, config: cloneConfig(this.config) };
+        }
+      }
+      if (!target) return;
+
+      const saveRes = await this.cb.onSaveAsset(target);
+      this.cb.onModeChange('custom');
+
+      if (saveRes && !saveRes.ok) {
+        const warnKey: LocaleKey =
+          saveRes.reason === 'quota'
+            ? 'statusQuotaExceeded'
+            : saveRes.reason === 'unavailable'
+              ? 'statusStorageUnavailable'
+              : 'statusPersistFailed';
+        this.setStatus(this.t(warnKey), 'warn');
+        if (this.clearBtn) this.clearBtn.hidden = false;
+        void this.refreshStorageFootprint(target.byteLength);
         return;
       }
 
-      const saved = this.cb.getSavedAsset();
-      if (saved) {
-        const updated: BakedCustomAsset = {
-          ...saved,
-          config: cloneConfig(this.config),
-        };
-        await this.cb.onSaveAsset(updated);
-        this.cb.onModeChange('custom');
-        this.close();
-      }
+      this.close();
     } catch (err) {
-      this.setStatus((err as Error)?.message || '保存失败');
+      this.setStatus((err as Error)?.message || this.t('statusSaveFailed'), 'warn');
     } finally {
       this.busy = false;
       if (this.saveBtn) this.saveBtn.disabled = false;

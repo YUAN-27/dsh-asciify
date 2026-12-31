@@ -14,6 +14,13 @@ import type { BakedCustomAsset, PluginBackgroundMode } from '../custom/types.ts'
 import { ZeroStateMachine } from '../state/machine.ts';
 import type { MachineOutput } from '../core/types.ts';
 import { AsciifyConfigPopover, POPOVER_CSS } from './config-popover.ts';
+import {
+  detectLocale,
+  formatLocaleMessage,
+  LOCALE_MESSAGES,
+  type AsciifyLocale,
+  type LocaleKey,
+} from './i18n.ts';
 
 const PACKAGE_NAME = 'dsh-asciify';
 const LOCALE_NS = 'dshAsciify';
@@ -121,6 +128,7 @@ class AsciifyHostController {
   private layer: HTMLDivElement | null = null;
   private canvas: HTMLCanvasElement | null = null;
   private fab: HTMLButtonElement | null = null;
+  private noticeEl: HTMLDivElement | null = null;
   private renderer: CelestialRenderer | null = null;
   private customController: CustomStageController | null = null;
   private resizeObserver: ResizeObserver | null = null;
@@ -142,11 +150,15 @@ class AsciifyHostController {
   private lastDrawTs = 0;
   private patrolSaveCounter = 0;
   private latestOutput: MachineOutput | null = null;
+  private webglUnavailable = false;
+  private webglNoticeDismissed = false;
   private disposed = false;
   private onStateNotify?: () => void;
+  private getLocaleFn: () => AsciifyLocale;
 
-  constructor(onStateNotify?: () => void) {
+  constructor(onStateNotify?: () => void, getLocale?: () => AsciifyLocale) {
     this.onStateNotify = onStateNotify;
+    this.getLocaleFn = getLocale ?? (() => detectLocale());
     this.reducedMq = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null;
     this.machine.subscribe((out) => this.applyMachineOutput(out));
 
@@ -154,16 +166,19 @@ class AsciifyHostController {
       getMode: () => this.bgMode,
       getSavedAsset: () => this.savedAsset,
       isLight: () => !isDarkTheme(),
+      getLocale: () => this.getLocaleFn(),
+      getWebglError: () => (this.webglUnavailable ? this.t('webglUnavailable') : null),
       onModeChange: (mode) => this.setBackgroundMode(mode),
       onSaveAsset: async (asset) => {
         this.savedAsset = asset;
-        await saveCustomAsset(asset);
+        const result = await saveCustomAsset(asset);
         this.customController?.setAsset(asset);
         this.onStateNotify?.();
         if (this.bgMode === 'custom' && this.heroVisible && this.enabled) {
           this.syncWhaleVisibility();
           this.customController?.summon();
         }
+        return result;
       },
       onClearAsset: async () => {
         this.savedAsset = null;
@@ -260,7 +275,7 @@ class AsciifyHostController {
     const target = e.target as HTMLElement | null;
     if (
       target?.closest(
-        '.dsh-asciify-fab, .dsh-asciify-backdrop, button, a, input, textarea, select, label, [role="button"], [role="textbox"], [role="combobox"], [role="option"], [role="menuitem"], [contenteditable="true"], form'
+        '.dsh-asciify-fab, .dsh-asciify-notice, .dsh-asciify-backdrop, button, a, input, textarea, select, label, [role="button"], [role="textbox"], [role="combobox"], [role="option"], [role="menuitem"], [contenteditable="true"], form'
       )
     ) {
       return;
@@ -360,13 +375,13 @@ class AsciifyHostController {
     }
   }
 
-  show(host: HTMLElement, sessionKey: string): void {
+  show(host: HTMLElement): void {
     if (this.disposed) return;
     if (this.host !== host) {
       this.unmountCanvas();
       this.mountCanvas(host);
     }
-    this.sessionKey = host.dataset.conversationSession || sessionKey || 'empty';
+    this.sessionKey = host.dataset.conversationSession || 'empty';
     this.heroVisible = true;
     this.syncFabVisibility();
     if (this.bgMode === 'custom' && this.enabled) {
@@ -405,7 +420,9 @@ class AsciifyHostController {
     const fab = document.createElement('button');
     fab.type = 'button';
     fab.className = 'dsh-asciify-fab';
-    fab.title = 'DSH Asciify 背景设置（星体 / 自定义 MP4·GIF）';
+    const fabLabel = this.t('fabTitle');
+    fab.title = fabLabel;
+    fab.setAttribute('aria-label', fabLabel);
     fab.textContent = '✦';
     fab.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -458,6 +475,7 @@ class AsciifyHostController {
         isLight: () => !isDarkTheme(),
         isReducedMotion: () => Boolean(this.reducedMq?.matches),
         onActivityChange: () => this.syncWhaleVisibility(),
+        onWebglUnavailable: () => this.handleWebglUnavailable(),
       });
       this.customController.setComposing(this.composing);
       this.customController.setAsset(this.savedAsset);
@@ -472,15 +490,67 @@ class AsciifyHostController {
       this.renderer = new CelestialRenderer(
         canvas,
         () => {
+          this.webglUnavailable = false;
           this.syncWhaleVisibility();
           this.renderSingleFrame();
           if (this.latestOutput?.shouldAnimate) this.startLoop();
         },
-        DSH_MAP_URLS
+        DSH_MAP_URLS,
+        {
+          onContextLost: () => {
+            this.stopLoop();
+          },
+          onContextRestored: () => {
+            if (this.bgMode !== 'celestial' || this.disposed) return;
+            this.renderer?.syncSize();
+            this.renderSingleFrame();
+            if (this.latestOutput?.shouldAnimate) this.startLoop();
+          },
+        }
       );
     } catch (err) {
       console.warn('[dsh-asciify] WebGL2 init failed:', err);
+      this.handleWebglUnavailable();
     }
+  }
+
+  private t(key: LocaleKey): string {
+    return formatLocaleMessage(this.getLocaleFn(), key);
+  }
+
+  private handleWebglUnavailable(): void {
+    this.webglUnavailable = true;
+    this.syncWhaleVisibility();
+    this.showWebglNotice();
+    this.onStateNotify?.();
+  }
+
+  private showWebglNotice(): void {
+    if (this.webglNoticeDismissed || !this.host || this.noticeEl || !this.enabled) return;
+    const notice = document.createElement('div');
+    notice.className = 'dsh-asciify-notice';
+    notice.setAttribute('role', 'status');
+    notice.setAttribute('aria-live', 'polite');
+    notice.dataset.light = isDarkTheme() ? '0' : '1';
+
+    const text = document.createElement('span');
+    text.textContent = this.t('webglUnavailable');
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'dsh-asciify-notice-close';
+    dismiss.setAttribute('aria-label', this.t('dismissNotice'));
+    dismiss.textContent = '×';
+    dismiss.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.webglNoticeDismissed = true;
+      notice.remove();
+      if (this.noticeEl === notice) this.noticeEl = null;
+    });
+
+    notice.append(text, dismiss);
+    this.host.appendChild(notice);
+    this.noticeEl = notice;
+    this.syncFabVisibility();
   }
 
   private unmountCanvas(): void {
@@ -501,6 +571,8 @@ class AsciifyHostController {
     this.customController = null;
     this.fab?.remove();
     this.fab = null;
+    this.noticeEl?.remove();
+    this.noticeEl = null;
     this.layer?.remove();
     this.layer = null;
     this.canvas = null;
@@ -508,12 +580,18 @@ class AsciifyHostController {
   }
 
   private syncFabTheme(): void {
-    if (this.fab) this.fab.dataset.light = isDarkTheme() ? '0' : '1';
+    const light = isDarkTheme() ? '0' : '1';
+    if (this.fab) this.fab.dataset.light = light;
+    if (this.noticeEl) this.noticeEl.dataset.light = light;
   }
 
   private syncFabVisibility(): void {
-    if (!this.fab) return;
-    this.fab.style.display = this.heroVisible ? 'inline-flex' : 'none';
+    if (this.fab) {
+      this.fab.style.display = this.heroVisible ? 'inline-flex' : 'none';
+    }
+    if (this.noticeEl) {
+      this.noticeEl.style.display = this.heroVisible && this.enabled ? 'inline-flex' : 'none';
+    }
   }
 
   private syncWhaleVisibility(): void {
@@ -531,7 +609,8 @@ class AsciifyHostController {
       this.host.toggleAttribute('data-dsh-asciify', hideWhale);
       return;
     }
-    const active = Boolean(this.renderer && (this.latestOutput?.visible || this.renderer.isPresenting));
+    // 等待贴图和恢复防抖期间也保持接管，避免新会话闪出原生鲸鱼。
+    const active = Boolean(this.renderer && (this.heroVisible || this.renderer.isPresenting));
     this.host.toggleAttribute('data-dsh-asciify', active);
   }
 
@@ -556,9 +635,9 @@ class AsciifyHostController {
     if (output.visible) {
       if (this.layer.style.display === 'none') {
         this.layer.style.display = '';
+        this.renderer?.syncSize();
       }
       this.canvas.style.willChange = 'transform, opacity';
-      this.renderer?.syncSize();
     }
 
     const syncLayerRest = () => {
@@ -570,10 +649,6 @@ class AsciifyHostController {
         this.renderer?.releaseBackingStore();
       }
     };
-
-    if (output.visible && this.renderer) {
-      this.host?.setAttribute('data-dsh-asciify', '');
-    }
 
     this.renderer?.present(
       output,
@@ -618,7 +693,10 @@ class AsciifyHostController {
       return;
     }
 
-    if (this.composing && !this.camera.getSnapshot().isSettling && now - this.lastDrawTs < 32) {
+    const snapBefore = this.camera.getSnapshot();
+    const adaptiveGap = this.renderer.minFrameIntervalMs;
+    const minGap = this.composing && !snapBefore.isSettling ? Math.max(32, adaptiveGap) : adaptiveGap;
+    if (minGap > 0 && now - this.lastDrawTs < minGap) {
       this.rafId = window.requestAnimationFrame(this.tick);
       return;
     }
@@ -677,6 +755,8 @@ export const inject = ['slots', 'locale'];
 export function apply(cordis: {
   effect: (fn: () => void | (() => void)) => void;
   locale?: {
+    current?: string;
+    language?: string;
     register: (ns: string, dict: Record<string, Record<string, string>>) => () => void;
   };
   slots: {
@@ -686,23 +766,11 @@ export function apply(cordis: {
 }): void {
   const listeners = new Set<() => void>();
   const notify = () => listeners.forEach((fn) => fn());
-  const controller = new AsciifyHostController(notify);
+  const resolveLocale = (): AsciifyLocale => detectLocale(cordis.locale?.current ?? cordis.locale?.language);
+  const controller = new AsciifyHostController(notify, resolveLocale);
 
   if (cordis.locale?.register) {
-    cordis.effect(() =>
-      cordis.locale!.register(LOCALE_NS, {
-        zh: {
-          enabled: '启用 ASCII 空态背景',
-          configure: '配置星体 / 自定义动画',
-          reset: '重置 / 预览',
-        },
-        en: {
-          enabled: 'Enable ASCII zero-state background',
-          configure: 'Configure Celestial / Custom',
-          reset: 'Reset / Preview',
-        },
-      })
-    );
+    cordis.effect(() => cordis.locale!.register(LOCALE_NS, LOCALE_MESSAGES));
   }
 
   cordis.effect(() => {
@@ -720,16 +788,25 @@ export function apply(cordis: {
     };
   });
 
-  function HeroProbe({ sessionId }: { sessionId?: string }) {
+  // DSH 先挂载 hero.frame，分配会话 ID 后才有 hero.options。
+  // 将探针放在与原生鲸鱼相同的插槽，保持宿主 children 的位置和生命周期。
+  function HeroFrame({ hero, children }: { hero: boolean; children: unknown }) {
     const ref = React.useRef<HTMLSpanElement | null>(null);
     React.useEffect(() => {
-      const el = ref.current;
-      const host = el?.closest('[data-conversation-region="chat"]') as HTMLElement | null;
+      if (!hero) return;
+      const host = ref.current?.closest<HTMLElement>('[data-conversation-region="chat"]');
       if (!host) return undefined;
-      controller.show(host, sessionId || 'empty');
-      return () => controller.hide(host);
-    }, [sessionId]);
-    return h('span', { ref, hidden: true, 'aria-hidden': 'true' });
+      controller.show(host);
+      const sessions = new MutationObserver(() => {
+        if (host.dataset.contentPhase === 'hero') controller.show(host);
+      });
+      sessions.observe(host, { attributes: true, attributeFilter: ['data-conversation-session'] });
+      return () => {
+        sessions.disconnect();
+        controller.hide(host);
+      };
+    }, [hero]);
+    return h(React.Fragment, null, children, hero ? h('span', { ref, hidden: true, 'aria-hidden': 'true' }) : null);
   }
 
   function AsciifySettings({ t }: { t?: (key: string) => string }) {
@@ -747,7 +824,9 @@ export function apply(cordis: {
       },
       () => controller.getBackgroundMode()
     );
-    const label = (k: string, fallback: string) => (typeof t === 'function' ? t(k) : fallback);
+    const loc = resolveLocale();
+    const label = (k: LocaleKey) => (typeof t === 'function' ? t(k) : formatLocaleMessage(loc, k));
+    const modeLabel = mode === 'custom' ? label('modeCustom') : label('modeCelestial');
 
     return h(
       'div',
@@ -763,7 +842,7 @@ export function apply(cordis: {
             notify();
           },
         }),
-        `${label('enabled', '启用 ASCII 空态背景')}（${mode === 'custom' ? '自定义动画' : '地球/月球'}）`
+        `${label('enabled')} (${modeLabel})`
       ),
       h(
         'div',
@@ -775,7 +854,7 @@ export function apply(cordis: {
             onClick: () => controller.openConfigPopover(),
             style: { padding: '4px 10px', cursor: 'pointer' },
           },
-          label('configure', '配置星体 / 自定义动画')
+          label('configure')
         ),
         h(
           'button',
@@ -784,17 +863,17 @@ export function apply(cordis: {
             onClick: () => controller.resetView(),
             style: { padding: '4px 10px', cursor: 'pointer' },
           },
-          label('reset', '重置 / 预览')
+          label('reset')
         )
       )
     );
   }
 
   cordis.effect(() =>
-    cordis.slots.inject('conversation.hero.options', () =>
+    cordis.slots.inject('conversation.hero.frame', () =>
       cordis.slots.register(
-        { name: 'conversation.hero.options', id: 'dsh-asciify-hero', order: 900 },
-        HeroProbe
+        { name: 'conversation.hero.frame', id: 'dsh-asciify-hero', order: 900 },
+        HeroFrame
       )
     )
   );

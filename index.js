@@ -32,10 +32,38 @@ function registerAssets(webServer) {
         }
         try {
           const stat = fs.statSync(filePath);
+          const etag = `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+          const lastModified = stat.mtime.toUTCString();
+          const headers = req.headers || {};
+          const ifNoneMatch = headers['if-none-match'] || headers['If-None-Match'];
+          const ifModifiedSince = headers['if-modified-since'] || headers['If-Modified-Since'];
+
+          res.setHeader('ETag', etag);
+          res.setHeader('Last-Modified', lastModified);
+          res.setHeader('Cache-Control', 'public, max-age=3600, must-revalidate');
+
+          const matchesEtag =
+            typeof ifNoneMatch === 'string' &&
+            ifNoneMatch
+              .split(',')
+              .map((s) => s.trim())
+              .some((tag) => tag === '*' || tag === etag || tag.replace(/^W\//, '') === etag.replace(/^W\//, ''));
+
+          const notModifiedSince =
+            !ifNoneMatch &&
+            typeof ifModifiedSince === 'string' &&
+            Number.isFinite(Date.parse(ifModifiedSince)) &&
+            Math.floor(stat.mtimeMs / 1000) <= Math.floor(Date.parse(ifModifiedSince) / 1000);
+
+          if (matchesEtag || notModifiedSince) {
+            res.statusCode = 304;
+            res.end();
+            return;
+          }
+
           res.statusCode = 200;
           res.setHeader('Content-Type', 'image/jpeg');
           res.setHeader('Content-Length', String(stat.size));
-          res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
           if (req.method === 'HEAD') {
             res.end();
             return;

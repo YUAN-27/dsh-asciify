@@ -42,7 +42,8 @@ export class ScenePresentation {
     if (leaving && this.active) return;
 
     const wasVisible = this.visible;
-    const fromOpacity = this.readVisualOpacity();
+    // 只有从可见态进入对话时才需要读取过渡中的透明度，避免聚焦、切会话时强制刷新样式。
+    const fromOpacity = leaving && wasVisible ? this.readVisualOpacity() : 0;
     this.cancel(false);
     this.visible = output.visible;
 

@@ -1,18 +1,18 @@
 import { CustomAsciiRenderer } from './renderer.ts';
+import {
+  computeAppearStarOpacity,
+  computeCustomFrameIndex,
+  computeDissolveStarOpacity,
+  computeTargetPlayMs,
+  GATHER_APPEAR_MS,
+  GATHER_DISSOLVE_MS,
+  LeaveJankGuard,
+  NATIVE_APPEAR_MS,
+  NATIVE_DISSOLVE_MS,
+  STAR_LEAVE_MS,
+  SUBJECT_LEAVE_MS,
+} from './stage-timing.ts';
 import type { BakedCustomAsset } from './types.ts';
-
-const NATIVE_APPEAR_MS = 480;
-const NATIVE_DISSOLVE_MS = 520;
-const GATHER_APPEAR_MS = 820;
-const GATHER_DISSOLVE_MS = 920;
-const STAR_LEAVE_MS = 300;
-const JANK_SINGLE_MS = 64;
-const JANK_PAIR_MS = 40;
-
-function smoothstep01(edge0: number, edge1: number, x: number): number {
-  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(0.0001, edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-}
 
 export type CustomStagePhase =
   | 'sleep'
@@ -24,9 +24,10 @@ export type CustomStagePhase =
 
 /**
  * 自定义动画完整生命周期控制器：
- * - 支持默认零散星空背景（20FPS 极低开销呼吸闪烁，可一键关闭）
+ * - 支持默认零散星空背景（低开销呼吸闪烁，可一键关闭）
  * - 支持原生涌现/消散（默认）与可选「星尘汇聚 / 由外向内散回星空」动效
- * - 进入活跃对话或关闭星空且静默时，彻底进入 sleep（0 rAF、display:none、1×1 零显存）
+ * - WebGL 上下文丢失时立即暂停 rAF，恢复后自动恢复当前画面与循环
+ * - 进入活跃对话、页面隐藏或关闭星空且静默时，彻底进入 sleep（0 rAF、display:none、1×1 零显存）
  */
 export class CustomStageController {
   private readonly layer: HTMLElement;
@@ -34,12 +35,14 @@ export class CustomStageController {
   private readonly isLight: () => boolean;
   private readonly isReducedMotion: () => boolean;
   private readonly onActivityChange?: (active: boolean) => void;
+  private readonly onWebglUnavailable?: (err: unknown) => void;
 
   private renderer: CustomAsciiRenderer | null = null;
   private asset: BakedCustomAsset | null = null;
   private phase: CustomStagePhase = 'sleep';
   private emptyVisible = false;
   private composing = false;
+  private contextLost = false;
   private rafId: number | null = null;
   private anim: Animation | null = null;
   private fallbackTimer: number | null = null;
@@ -57,12 +60,14 @@ export class CustomStageController {
     isLight: () => boolean;
     isReducedMotion: () => boolean;
     onActivityChange?: (active: boolean) => void;
+    onWebglUnavailable?: (err: unknown) => void;
   }) {
     this.layer = options.layer;
     this.canvas = options.canvas;
     this.isLight = options.isLight;
     this.isReducedMotion = options.isReducedMotion;
     this.onActivityChange = options.onActivityChange;
+    this.onWebglUnavailable = options.onWebglUnavailable;
     this.sleepLayer();
   }
 
@@ -97,9 +102,7 @@ export class CustomStageController {
       return;
     }
 
-    const singleMs = Math.max(800, asset.durationMs);
-    const desired = singleMs <= 2400 ? singleMs * 2 : singleMs;
-    this.targetPlayMs = Math.max(3400, Math.min(6200, desired));
+    this.targetPlayMs = computeTargetPlayMs(asset.durationMs);
     this.lastDrawnIndex = -1;
 
     if (this.phase === 'playing') {
@@ -116,6 +119,14 @@ export class CustomStageController {
   /** 控制空态舞台可见性：进入空态按需唤醒零散星空，离开进入对话则零卡顿退场并回收显存 */
   setEmptyVisible(visible: boolean, sameSession = true): void {
     if (this.disposed) return;
+
+    // 页面隐藏或强制切换会话时，即使 emptyVisible 已为 false（如正在 leaving-chat）也必须彻底停掉 rAF
+    if (!visible && !sameSession) {
+      this.emptyVisible = false;
+      this.stopImmediate();
+      return;
+    }
+
     if (visible === this.emptyVisible) return;
     this.emptyVisible = visible;
 
@@ -131,16 +142,11 @@ export class CustomStageController {
       return;
     }
 
-    // 离开空态进入对话或切换会话
-    if (!sameSession) {
-      this.stopImmediate();
-      return;
-    }
     this.leaveToChat();
   }
 
   syncSize(width?: number, height?: number): void {
-    if (this.phase === 'sleep' || this.phase === 'leaving-chat') return;
+    if (this.phase === 'sleep' || this.phase === 'leaving-chat' || this.contextLost) return;
     if (this.renderer?.syncSize(width, height)) {
       const now = performance.now();
       if (this.phase === 'idle-starfield') {
@@ -160,6 +166,7 @@ export class CustomStageController {
   }
 
   refreshTheme(): void {
+    if (this.contextLost) return;
     const now = performance.now();
     if (this.phase === 'idle-starfield') {
       this.renderStarfieldOnly(now);
@@ -184,7 +191,7 @@ export class CustomStageController {
 
   /** 召唤自定义动画出现（原生涌现或星尘汇聚） */
   summon(): void {
-    if (this.disposed || !this.asset) return;
+    if (this.disposed || !this.asset || this.contextLost) return;
     this.cancelTimersAndAnim();
     if (!this.ensureRenderer()) return;
 
@@ -249,7 +256,7 @@ export class CustomStageController {
     const fromOpacity = this.readVisualOpacity();
     this.cancelTimersAndAnim();
 
-    if (this.isReducedMotion() || !this.asset || !this.renderer || fromOpacity <= 0.01) {
+    if (this.isReducedMotion() || this.contextLost || !this.asset || !this.renderer || fromOpacity <= 0.01) {
       if (this.emptyVisible && this.starfieldEnabled) {
         this.enterIdleStarfield(false);
       } else {
@@ -274,7 +281,6 @@ export class CustomStageController {
       }
     };
 
-    // 无星空背景时，叠加 GPU 合成线程漂移淡出；开启星空时保持画布静止让主体原位/散回星空无缝衔接
     if (!keepStarfield && typeof this.canvas.animate === 'function') {
       this.canvas.style.transition = 'none';
       this.canvas.style.opacity = String(fromOpacity);
@@ -299,16 +305,13 @@ export class CustomStageController {
 
     const tickDissolve = (now: number) => {
       this.rafId = null;
-      if (this.disposed || this.phase !== 'dissolving' || !this.asset || !this.renderer) return;
+      if (this.disposed || this.contextLost || this.phase !== 'dissolving' || !this.asset || !this.renderer) return;
       const raw = Math.min(1, Math.max(0, (now - launchTs) / duration));
       if (raw >= 1) {
         if (!this.anim) finish();
         return;
       }
-      // 汇聚模式消失时：外圈散出后背景星空从纯黑温柔恢复（0 -> 1）；原生模式亦同步从纯黑柔和复现
-      const starRecovery = keepStarfield
-        ? smoothstep01(useGather ? 0.30 : 0.16, 1.0, raw)
-        : 0;
+      const starRecovery = computeDissolveStarOpacity(keepStarfield, raw, useGather);
       this.renderer.render(this.asset, freezeFrameIdx, {
         light: this.isLight(),
         appear: 1,
@@ -340,13 +343,13 @@ export class CustomStageController {
     const hadSubject = this.phase === 'appearing' || this.phase === 'playing' || this.phase === 'dissolving';
     this.cancelTimersAndAnim();
 
-    if (this.isReducedMotion() || !this.renderer || fromOpacity <= 0.01) {
+    if (this.isReducedMotion() || this.contextLost || !this.renderer || fromOpacity <= 0.01) {
       this.stopImmediate();
       return;
     }
 
     this.phase = 'leaving-chat';
-    const duration = hadSubject ? 440 : STAR_LEAVE_MS;
+    const duration = hadSubject ? SUBJECT_LEAVE_MS : STAR_LEAVE_MS;
     const useGather = hadSubject && this.starGatherEnabled;
     const freezeFrameIdx = hadSubject && this.asset ? this.computeFrameIndex(performance.now()) : 0;
     this.canvas.style.transition = 'none';
@@ -386,27 +389,12 @@ export class CustomStageController {
 
     // 轨道 B：主体零拷贝粒化/星尘扩散 + 主线程卡顿护盾
     const launchTs = performance.now();
-    let firstTs = 0;
-    let prevTs = 0;
-    let slowStreak = 0;
+    const jankGuard = new LeaveJankGuard(launchTs, this.anim !== null);
 
     const tickLeave = (now: number) => {
       this.rafId = null;
-      if (this.disposed || this.phase !== 'leaving-chat' || !this.asset || !this.renderer) return;
-      if (firstTs === 0) {
-        if (this.anim && now - launchTs > 120) return;
-        firstTs = now;
-        prevTs = now;
-      } else {
-        const dt = now - prevTs;
-        prevTs = now;
-        if (dt > JANK_SINGLE_MS) return;
-        if (dt > JANK_PAIR_MS) {
-          if (++slowStreak >= 2) return;
-        } else {
-          slowStreak = 0;
-        }
-      }
+      if (this.disposed || this.contextLost || this.phase !== 'leaving-chat' || !this.asset || !this.renderer) return;
+      if (jankGuard.shouldYield(now)) return;
 
       const raw = Math.min(1, Math.max(0, (now - launchTs) / duration));
       if (raw >= 1) {
@@ -430,7 +418,7 @@ export class CustomStageController {
     this.rafId = requestAnimationFrame(tickLeave);
   }
 
-  /** 进入静默零散星空态（20FPS 柔和闪烁，极低开销） */
+  /** 进入静默零散星空态（温和限频呼吸闪烁，极低开销） */
   private enterIdleStarfield(fadeIn: boolean): void {
     if (this.disposed) return;
     this.cancelTimersAndAnim();
@@ -455,10 +443,12 @@ export class CustomStageController {
 
     const now = performance.now();
     this.lastDrawTs = now;
-    this.renderStarfieldOnly(now);
+    if (!this.contextLost) {
+      this.renderStarfieldOnly(now);
+    }
     if (wasSleeping) this.onActivityChange?.(true);
 
-    if (!this.isReducedMotion()) {
+    if (!this.isReducedMotion() && !this.contextLost) {
       this.rafId = requestAnimationFrame(this.tickIdleStarfield);
     }
   }
@@ -482,21 +472,42 @@ export class CustomStageController {
   }
 
   private ensureRenderer(): boolean {
-    if (this.renderer) return true;
+    if (this.renderer) return !this.contextLost;
     try {
-      this.renderer = new CustomAsciiRenderer(this.canvas);
+      this.renderer = new CustomAsciiRenderer(this.canvas, {
+        onContextLost: () => {
+          this.contextLost = true;
+          this.cancelTimersAndAnim();
+        },
+        onContextRestored: () => {
+          this.contextLost = false;
+          if (this.disposed || !this.emptyVisible) return;
+          if (this.phase === 'idle-starfield' || this.phase === 'dissolving') {
+            this.enterIdleStarfield(false);
+          } else if ((this.phase === 'appearing' || this.phase === 'playing') && this.asset) {
+            this.lastDrawnIndex = -1;
+            const now = performance.now();
+            this.renderSubjectFrame(1, 0, now);
+            if (!this.isReducedMotion()) {
+              this.rafId = requestAnimationFrame(this.tickActive);
+            }
+          }
+        },
+      });
       return true;
     } catch (err) {
       console.warn('[dsh-asciify] Custom WebGL2 init failed:', err);
+      this.onWebglUnavailable?.(err);
       return false;
     }
   }
 
   private readonly tickIdleStarfield = (now: number): void => {
     this.rafId = null;
-    if (this.disposed || this.phase !== 'idle-starfield' || !this.renderer) return;
-    // 星空顶温和限频（正常 24FPS 如丝般缓动 / 打字 12FPS 极省电），单帧 < 0.1ms
-    const minGap = this.composing ? 84 : 42;
+    if (this.disposed || this.contextLost || this.phase !== 'idle-starfield' || !this.renderer) return;
+    // 星空顶温和限频（按 GPU 档位自适应，打字时进一步降频省电）
+    const baseGap = this.renderer.starfieldIntervalMs;
+    const minGap = this.composing ? Math.max(84, baseGap * 2) : baseGap;
     if (now - this.lastDrawTs >= minGap) {
       this.lastDrawTs = now;
       this.renderStarfieldOnly(now);
@@ -506,7 +517,7 @@ export class CustomStageController {
 
   private readonly tickActive = (now: number): void => {
     this.rafId = null;
-    if (this.disposed || !this.asset || !this.renderer) return;
+    if (this.disposed || this.contextLost || !this.asset || !this.renderer) return;
     if (this.phase !== 'appearing' && this.phase !== 'playing') return;
 
     const useGather = this.starGatherEnabled;
@@ -543,13 +554,12 @@ export class CustomStageController {
   };
 
   private computeFrameIndex(now: number): number {
-    if (!this.asset || this.asset.frameCount <= 1) return 0;
-    const elapsedSec = Math.max(0, (now - this.startTs) / 1000);
-    return Math.floor(elapsedSec * this.asset.fps) % this.asset.frameCount;
+    if (!this.asset) return 0;
+    return computeCustomFrameIndex(now, this.startTs, this.asset.fps, this.asset.frameCount);
   }
 
   private renderStarfieldOnly(now: number): void {
-    if (!this.renderer) return;
+    if (!this.renderer || this.contextLost) return;
     this.renderer.render(null, 0, {
       light: this.isLight(),
       appear: 1,
@@ -563,15 +573,11 @@ export class CustomStageController {
   }
 
   private renderSubjectFrame(appear: number, dissolve: number, now: number): void {
-    if (!this.asset || !this.renderer) return;
+    if (!this.asset || !this.renderer || this.contextLost) return;
     const idx = this.computeFrameIndex(now);
     this.lastDrawnIndex = idx;
     const useGather = this.starGatherEnabled;
-    // 汇聚/出现时背景星空顺滑退入纯黑（1 -> 0），播放期保持绝对纯净黑底零干扰
-    const starOp =
-      this.starfieldEnabled && appear < 0.999
-        ? 1 - smoothstep01(useGather ? 0.04 : 0.0, useGather ? 0.68 : 0.78, appear)
-        : 0;
+    const starOp = computeAppearStarOpacity(this.starfieldEnabled, appear, useGather);
     this.renderer.render(this.asset, idx, {
       light: this.isLight(),
       appear,

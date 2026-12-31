@@ -1,6 +1,11 @@
 node_modules/
 dist/
+dist-plugin/
 mp4/
+showcase-video/
+docs/node_modules/
+assets/showcase.mp4
+assets/showcase.gif
 *.log
 .DS_Store
 Thumbs.db

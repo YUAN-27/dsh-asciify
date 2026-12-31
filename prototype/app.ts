@@ -96,12 +96,13 @@ const popover = new AsciifyConfigPopover({
   onModeChange: (mode) => setBgMode(mode),
   onSaveAsset: async (asset) => {
     savedCustomAsset = asset;
-    await saveCustomAsset(asset);
+    const res = await saveCustomAsset(asset);
     customController.setAsset(asset);
     if (bgMode === 'custom' && manualBusinessState === 'idle-zero') {
       customController.summon();
     }
     syncViewUi(camera.getView());
+    return res;
   },
   onClearAsset: async () => {
     savedCustomAsset = null;
@@ -397,7 +398,15 @@ composerInputEl.addEventListener('blur', () => {
   }
 });
 
-document.addEventListener('visibilitychange', () => syncMachine());
+document.addEventListener('visibilitychange', () => {
+  if (bgMode === 'custom') {
+    const visible =
+      document.visibilityState === 'visible' &&
+      (manualBusinessState === 'idle-zero' || manualBusinessState === 'composing');
+    customController.setEmptyVisible(visible, false);
+  }
+  syncMachine();
+});
 reducedMq.addEventListener('change', () => syncMachine());
 
 const resizeObserver = new ResizeObserver((entries) => {

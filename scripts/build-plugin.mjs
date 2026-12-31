@@ -46,35 +46,60 @@ async function main() {
               `function defaultMapUrls() { return ['/dsh-asciify/assets/land_ocean_ice_2048.jpg','/dsh-asciify/assets/cloud_combined_2048.jpg','/dsh-asciify/assets/lroc_color_2k.jpg']; }`
             );
           }
-          // 构建时精简 GLSL 注释与冗余缩进（保留 #version 300 es 首行换行），进一步压缩插件体积
+          // 构建时精简 GLSL 注释与冗余空白（保留 #version 300 es 等预处理指令独占行），进一步压缩插件体积
           if (
             norm.endsWith('/src/celestial/globe.ts') ||
             norm.endsWith('/src/celestial/starlight.ts') ||
-            norm.endsWith('/src/custom/renderer.ts')
+            norm.endsWith('/src/custom/renderer.ts') ||
+            norm.endsWith('/src/custom/shaders.ts')
           ) {
-            out = out.replace(/`(#version 300 es[\s\S]*?)`/g, (_m, glsl) => {
-              const compact = glsl
+            const compactGlsl = (glsl) => {
+              const lines = glsl
                 .split('\n')
-                .map((line) => line.replace(/\/\/.*$/, '').trim())
-                .filter(Boolean)
-                .join('\n');
-              return '`' + compact + '`';
-            });
-            out = out.replace(/(export const STARLIGHT_GLSL = `)([\s\S]*?)(`;)/g, (_m, head, glsl, tail) => {
-              const compact = glsl
-                .split('\n')
-                .map((line) => line.replace(/\/\/.*$/, '').trim())
-                .filter(Boolean)
-                .join('\n');
-              return head + compact + tail;
-            });
+                .map((line) => {
+                  const trimmed = line.replace(/\/\/.*$/, '').trim();
+                  if (!trimmed || trimmed.startsWith('#')) return trimmed;
+                  return trimmed
+                    .replace(/\s+/g, ' ')
+                    .replace(/\s*([,;{}()?:])\s*/g, '$1')
+                    .replace(/\s*([=!<>]=|\+=|-=|\*=|\/=|&&|\|\||[=<>*/])\s*/g, '$1')
+                    .replace(/([\w.)])\s+([+-])\s+([\w.(])/g, '$1$2$3');
+                })
+                .filter(Boolean);
+              let joined = '';
+              for (const line of lines) {
+                if (!joined) {
+                  joined = line;
+                } else if (joined.endsWith('\n') || line.startsWith('#')) {
+                  joined += (joined.endsWith('\n') ? '' : '\n') + line;
+                } else if (/[;{}]$/.test(joined)) {
+                  joined += line;
+                } else {
+                  joined += '\n' + line;
+                }
+                if (line.startsWith('#')) joined += '\n';
+              }
+              return joined.trimEnd();
+            };
+
+            out = out.replace(/`(#version 300 es[\s\S]*?)`/g, (_m, glsl) => '`' + compactGlsl(glsl) + '`');
+            out = out.replace(
+              /(export const (?:STARLIGHT_(?:VERTEX|GLSL)|ASCII_(?:HASH|COMMON)_GLSL) = `)([\s\S]*?)(`;)/g,
+              (_m, head, glsl, tail) => head + compactGlsl(glsl) + tail
+            );
           }
-          if (norm.endsWith('/src/plugin/config-popover.ts') || norm.endsWith('/src/plugin/client.entry.ts')) {
-            out = out.replace(/(const (?:POPOVER_CSS|PLUGIN_CSS) = `)([\s\S]*?)(`;)/g, (_m, head, css, tail) => {
+          if (
+            norm.endsWith('/src/plugin/config-popover.ts') ||
+            norm.endsWith('/src/plugin/popover-styles.ts') ||
+            norm.endsWith('/src/plugin/client.entry.ts')
+          ) {
+            out = out.replace(/((?:export )?const (?:POPOVER_CSS|PLUGIN_CSS) = `)([\s\S]*?)(`;)/g, (_m, head, css, tail) => {
               const compact = css
                 .replace(/\/\*[\s\S]*?\*\//g, '')
                 .replace(/\s*\n\s*/g, ' ')
                 .replace(/\s*([{}:;,])\s*/g, '$1')
+                .replace(/;}/g, '}')
+                .replace(/\b0\.(\d)/g, '.$1')
                 .trim();
               return head + compact + tail;
             });

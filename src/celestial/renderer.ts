@@ -1,4 +1,5 @@
 import { GlobePass } from './globe.ts';
+import { AdaptiveQualityController, detectInitialPerfTier, type PerfTier } from './perf-tier.ts';
 import { ScenePresentation } from './presentation.ts';
 import type { MachineOutput } from '../core/types.ts';
 import { parseHexRgb, relativeLuminance } from './palette.ts';
@@ -11,16 +12,22 @@ export interface CelestialRendererStats {
   p95Ms: number;
   glyphsDrawn: number;
   dpr: number;
+  perfTier: PerfTier;
+}
+
+export interface CelestialContextCallbacks {
+  readonly onContextLost?: () => void;
+  readonly onContextRestored?: () => void;
 }
 
 const PERF_WINDOW = 90;
-/** 上限 1.5：在 100%~150% Windows 缩放下 1:1 原生锐利，在 200%/4K 屏下直降 44% 填充率与显存 */
-const MAX_DPR = 1.5;
 
 /**
  * 纯 WebGL2 GPU 拟真 ASCII 地球 / 月球渲染器外壳。
  * - 关闭 depth/stencil 缓冲（省去 50% 默认帧缓冲显存）
  * - 启用 premultipliedAlpha 直通 Chromium Viz 合成快路径
+ * - 监听 webglcontextlost / webglcontextrestored 自动暂停与重建全部 GPU 资源
+ * - 支持低端/软件 GPU 自适应 DPR、字符网格缩放与帧率节流
  * - 零每帧 getBoundingClientRect() 强制回流，完全由 ResizeObserver 驱动
  * - 进入对话隐藏后主动回收 Swapchain 显存（1×1）
  */
@@ -28,11 +35,14 @@ export class CelestialRenderer {
   private readonly presentation: ScenePresentation;
   private readonly canvas: HTMLCanvasElement;
   private readonly globe: GlobePass;
+  private readonly quality: AdaptiveQualityController;
+  private readonly lifecycle?: CelestialContextCallbacks;
 
   private cssWidth = 0;
   private cssHeight = 0;
   private dpr = 1;
   private backingReleased = false;
+  private contextLost = false;
   private hoveredBody: CelestialHitTarget = 'space';
 
   private drawCount = 0;
@@ -43,7 +53,8 @@ export class CelestialRenderer {
   constructor(
     canvas: HTMLCanvasElement,
     onReady?: () => void,
-    mapUrls?: readonly [string, string, string]
+    mapUrls?: readonly [string, string, string],
+    lifecycle?: CelestialContextCallbacks
   ) {
     const gl = canvas.getContext('webgl2', {
       alpha: true,
@@ -58,6 +69,8 @@ export class CelestialRenderer {
       throw new Error('WebGL2 is required for the pure-ASCII celestial renderer');
     }
     this.canvas = canvas;
+    this.lifecycle = lifecycle;
+    this.quality = new AdaptiveQualityController(detectInitialPerfTier(gl));
     this.presentation = new ScenePresentation(canvas, gl);
     this.globe = new GlobePass(
       gl,
@@ -66,15 +79,43 @@ export class CelestialRenderer {
       },
       mapUrls
     );
+    canvas.addEventListener('webglcontextlost', this.onContextLost);
+    canvas.addEventListener('webglcontextrestored', this.onContextRestored);
     this.syncSize();
   }
 
+  private readonly onContextLost = (e: Event): void => {
+    e.preventDefault();
+    if (this.disposed) return;
+    this.contextLost = true;
+    this.presentation.dispose();
+    this.globe.handleContextLost();
+    this.lifecycle?.onContextLost?.();
+  };
+
+  private readonly onContextRestored = (): void => {
+    if (this.disposed) return;
+    this.contextLost = false;
+    this.backingReleased = false;
+    this.syncSize();
+    this.globe.handleContextRestored();
+    this.lifecycle?.onContextRestored?.();
+  };
+
   get ready(): boolean {
-    return !this.disposed && this.globe.ready;
+    return !this.disposed && !this.contextLost && this.globe.ready;
   }
 
   get isPresenting(): boolean {
     return !this.disposed && this.presentation.active;
+  }
+
+  get perfTier(): PerfTier {
+    return this.quality.currentTier;
+  }
+
+  get minFrameIntervalMs(): number {
+    return this.quality.profile.minFrameIntervalMs;
   }
 
   setHoveredBody(target: CelestialHitTarget): void {
@@ -92,7 +133,7 @@ export class CelestialRenderer {
       output,
       reduced || !this.ready || this.backingReleased,
       (progress) => {
-        if (this.disposed || this.backingReleased || !this.globe.ready) return;
+        if (this.disposed || this.contextLost || this.backingReleased || !this.globe.ready) return;
         this.globe.render(
           snapshot,
           this.cssWidth,
@@ -101,7 +142,8 @@ export class CelestialRenderer {
           light,
           1,
           this.hoveredBody,
-          progress
+          progress,
+          this.quality.profile.cellScale
         );
       },
       onDone
@@ -124,7 +166,7 @@ export class CelestialRenderer {
 
     const width = Math.max(1, Math.round(rawW));
     const height = Math.max(1, Math.round(rawH));
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    const dpr = Math.min(window.devicePixelRatio || 1, this.quality.profile.maxDpr);
 
     const backingW = Math.round(width * dpr);
     const backingH = Math.round(height * dpr);
@@ -156,12 +198,12 @@ export class CelestialRenderer {
   }
 
   clear(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.contextLost) return;
     this.globe.clear();
   }
 
   render(snapshot: CameraSnapshot, options: CelestialRenderOptions): void {
-    if (this.disposed || !this.globe.ready) return;
+    if (this.disposed || this.contextLost || !this.globe.ready) return;
     const start = performance.now();
     if (this.backingReleased || this.cssWidth < 1 || this.cssHeight < 1) {
       if (!this.syncSize()) return;
@@ -183,10 +225,15 @@ export class CelestialRenderer {
       isLight,
       masterAlpha,
       this.hoveredBody,
-      0
+      0,
+      this.quality.profile.cellScale
     );
 
-    this.recordPerf(performance.now() - start);
+    const elapsed = performance.now() - start;
+    this.recordPerf(elapsed);
+    if (this.quality.recordFrame(elapsed) && this.cssWidth > 0 && this.cssHeight > 0) {
+      this.syncSize(this.cssWidth, this.cssHeight);
+    }
   }
 
   private recordPerf(elapsedMs: number): void {
@@ -209,11 +256,14 @@ export class CelestialRenderer {
       p95Ms,
       glyphsDrawn: 0,
       dpr: this.dpr,
+      perfTier: this.quality.currentTier,
     };
   }
 
   dispose(): void {
     this.disposed = true;
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
     this.presentation.dispose();
     this.globe.dispose();
     this.drawTimes = [];

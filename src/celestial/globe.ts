@@ -1,5 +1,5 @@
 import { projectOrbit } from './camera.ts';
-import { STARLIGHT_GLSL } from './starlight.ts';
+import { ASCII_COMMON_GLSL, ASCII_HASH_GLSL, drawStarlight, STARLIGHT_GLSL, STARLIGHT_VERTEX } from './starlight.ts';
 import type { CameraSnapshot, CelestialHitTarget } from './types.ts';
 
 // NASA GSFC / Reto Stöckli, Blue Marble (2002), land and clouds.
@@ -83,7 +83,18 @@ export function buildAsciiAtlasCanvas(): HTMLCanvasElement {
 }
 
 const vertex = `#version 300 es
+precision highp float;
+uniform vec4 screen, pose;
+uniform highp int pass;
+
+${ASCII_HASH_GLSL}
+${STARLIGHT_VERTEX}
+
 void main() {
+  if (pass == 0) {
+    placeStarlight(pose.z);
+    return;
+  }
   vec2 xy = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
   gl_Position = vec4(2.0 * xy - 1.0, 0.0, 1.0);
 }`;
@@ -96,7 +107,7 @@ uniform vec4 body;     // x, y, radius, visibility in CSS px
 uniform vec4 pose;     // yaw, pitch, time, hover
 uniform vec4 screen;   // width, height, dpr, lightTheme (0=dark, 1=light)
 uniform vec4 extra;    // cellW, cellH, dissolve (0..1), unused
-uniform int pass;      // 0 sky, 1 earth, 2 moon
+uniform highp int pass; // 0 sky, 1 earth, 2 moon
 
 out vec4 color;
 
@@ -104,54 +115,11 @@ const float GLYPH_COUNT = 64.0;
 const float PI = 3.14159265;
 const float TAU = 6.28318530;
 
-float hash(vec2 p) {
-  vec3 v = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
-  v += dot(v, v.yzx + 33.33);
-  return fract((v.x + v.y) * v.z);
-}
-
 float luma(vec3 c) {
   return dot(c, vec3(.299, .587, .114));
 }
 
-// 4x4 有序 Bayer 抖动，让大洋与月海渐变在字符阶梯间过渡更细腻无断层
-float bayer4(vec2 cellId) {
-  vec2 p = mod(floor(cellId), 4.0);
-  int x = int(p.x);
-  int y = int(p.y);
-  int idx = x + y * 4;
-  float v = 0.0;
-  if (idx == 0) v = 0.0;
-  else if (idx == 1) v = 8.0;
-  else if (idx == 2) v = 2.0;
-  else if (idx == 3) v = 10.0;
-  else if (idx == 4) v = 12.0;
-  else if (idx == 5) v = 4.0;
-  else if (idx == 6) v = 14.0;
-  else if (idx == 7) v = 6.0;
-  else if (idx == 8) v = 3.0;
-  else if (idx == 9) v = 11.0;
-  else if (idx == 10) v = 1.0;
-  else if (idx == 11) v = 9.0;
-  else if (idx == 12) v = 15.0;
-  else if (idx == 13) v = 7.0;
-  else if (idx == 14) v = 13.0;
-  else v = 5.0;
-  return (v / 16.0) - 0.5;
-}
-
-// 从单通道 R8 字形图集采样指定字符索引的覆盖率
-float sampleGlyph(float glyphIdx, vec2 localUv) {
-  float idx = clamp(floor(glyphIdx + 0.5), 0.0, GLYPH_COUNT - 1.0);
-  // 留极小内边距防止相邻字符串色
-  vec2 padUv = clamp(localUv, vec2(0.02), vec2(0.98));
-  float u = (idx + padUv.x) / GLYPH_COUNT;
-  float v = padUv.y;
-  float a = texture(glyphAtlas, vec2(u, v)).r;
-  // 轻微锐化字形笔画，保证超细网格下依然刀锋般清晰
-  return smoothstep(0.18, 0.72, a);
-}
-
+${ASCII_COMMON_GLSL}
 ${STARLIGHT_GLSL}
 
 // 统一计算地球 / 月球某细胞中心的拟真灰度亮度 (0..1)
@@ -231,7 +199,7 @@ void main() {
       starFade = 1.0 - smoothstep(0.0, 0.65, dissolve);
       if (starFade < 0.008) discard;
     }
-    vec4 sky = evalStarlightHeadliner(pixel, screen.xy, pose.z, isLight) * (body.w * starFade);
+    vec4 sky = evalStarlightHeadliner(pixel, screen.xy, isLight) * (body.w * starFade);
     if (sky.a < 0.004) discard;
     color = sky;
     return;
@@ -360,11 +328,15 @@ export function programFor(gl: WebGL2RenderingContext, vertexSource: string, fra
 
 export class GlobePass {
   private readonly gl: WebGL2RenderingContext;
-  private readonly program: WebGLProgram;
-  private readonly textures: WebGLTexture[] = [];
-  private readonly atlasTexture: WebGLTexture;
-  private readonly uniforms: Record<string, WebGLUniformLocation | null> = {};
+  private readonly invalidate: () => void;
+  private readonly resolvedUrls: readonly [string, string, string];
+  private program: WebGLProgram | null = null;
+  private textures: WebGLTexture[] = [];
+  private atlasTexture: WebGLTexture | null = null;
+  private uniforms: Record<string, WebGLUniformLocation | null> = {};
   private disposed = false;
+  private contextLost = false;
+  private loadGen = 0;
   private loaded = 0;
 
   constructor(
@@ -373,9 +345,23 @@ export class GlobePass {
     mapUrls?: readonly [string, string, string]
   ) {
     this.gl = gl;
-    this.program = programFor(gl, vertex, fragment);
+    this.invalidate = invalidate;
+    this.resolvedUrls = mapUrls ?? defaultMapUrls();
+    this.initResources();
+  }
+
+  private initResources(): void {
+    const { gl } = this;
+    if (this.disposed || gl.isContextLost()) return;
+    const gen = ++this.loadGen;
+    this.loaded = 0;
+    this.textures = [];
+    this.uniforms = {};
+
+    const program = programFor(gl, vertex, fragment);
+    this.program = program;
     for (const name of ['body', 'screen', 'pose', 'extra', 'pass']) {
-      this.uniforms[name] = gl.getUniformLocation(this.program, name);
+      this.uniforms[name] = gl.getUniformLocation(program, name);
     }
     gl.disable(gl.DITHER);
     gl.enable(gl.BLEND);
@@ -383,29 +369,29 @@ export class GlobePass {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
     // 上传预烘培的 64 级实测密度 ASCII 字形图集至纹理单元 3（单通道 R8，仅 24 KB）
-    this.atlasTexture = gl.createTexture()!;
+    const atlasTexture = gl.createTexture()!;
+    this.atlasTexture = atlasTexture;
     const atlasCanvas = buildAsciiAtlasCanvas();
     gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
+    gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, gl.RED, gl.UNSIGNED_BYTE, atlasCanvas);
-    gl.uniform1i(gl.getUniformLocation(this.program, 'glyphAtlas'), 3);
+    gl.uniform1i(gl.getUniformLocation(program, 'glyphAtlas'), 3);
 
     // 上传 NASA 2K 贴图：云层与月球使用单通道 R8（显存减半至 ~12.6 MB），上传完即释放 CPU 位图引用
-    const resolvedUrls = mapUrls ?? defaultMapUrls();
-    resolvedUrls.forEach((src, i) => {
+    this.resolvedUrls.forEach((src, i) => {
       const tex = gl.createTexture()!;
       this.textures.push(tex);
-      gl.uniform1i(gl.getUniformLocation(this.program, ['surfaceMap', 'clouds', 'moonMap'][i]), i);
+      gl.uniform1i(gl.getUniformLocation(program, ['surfaceMap', 'clouds', 'moonMap'][i]), i);
       const singleChannel = i !== 0;
       const image = new Image();
       image.decoding = 'async';
       image.onload = image.onerror = () => {
         image.onload = image.onerror = null;
-        if (this.disposed) {
+        if (this.disposed || this.contextLost || gen !== this.loadGen || gl.isContextLost()) {
           image.src = '';
           return;
         }
@@ -441,14 +427,30 @@ export class GlobePass {
         }
         // 上传 GPU 后立即解除 CPU Image 解码缓存引用，避免白白常驻 ~25 MB 内存
         image.src = '';
-        if (++this.loaded === resolvedUrls.length) invalidate();
+        if (++this.loaded === this.resolvedUrls.length) this.invalidate();
       };
       image.src = src;
     });
   }
 
+  handleContextLost(): void {
+    this.contextLost = true;
+    this.loadGen += 1;
+    this.loaded = 0;
+    this.program = null;
+    this.atlasTexture = null;
+    this.textures = [];
+    this.uniforms = {};
+  }
+
+  handleContextRestored(): void {
+    if (this.disposed) return;
+    this.contextLost = false;
+    this.initResources();
+  }
+
   get ready(): boolean {
-    return !this.disposed && this.loaded === 3 && !this.gl.isContextLost();
+    return !this.disposed && !this.contextLost && this.program !== null && this.loaded === 3 && !this.gl.isContextLost();
   }
 
   render(
@@ -459,14 +461,16 @@ export class GlobePass {
     light: boolean,
     opacity: number,
     hovered: CelestialHitTarget,
-    dissolve = 0
+    dissolve = 0,
+    cellScale = 1
   ): void {
-    if (!this.ready) return;
+    if (!this.ready || !this.program) return;
     const { gl, uniforms } = this;
     gl.useProgram(this.program);
 
     // 网格锚定在屏幕上，镜头运动只改变球面采样，避免星空和字符整屏跳动。
-    const cellW = Math.max(3.4, Math.min(4.8, Math.min(width, height) * 0.0043));
+    const scale = Math.max(1, cellScale);
+    const cellW = Math.max(3.4, Math.min(4.8, Math.min(width, height) * 0.0043)) * scale;
     const cellH = cellW * 1.38;
     const clampedDissolve = Math.max(0, Math.min(1, dissolve));
 
@@ -476,11 +480,11 @@ export class GlobePass {
     gl.uniform4f(uniforms.extra, cellW, cellH, clampedDissolve, 0);
 
     // Pass 0: 星空 ASCII 符号（消散后段星尘已全部散尽，直接跳过全屏 Pass）
-    if (clampedDissolve < 0.78) {
+    if (clampedDissolve < 0.65) {
       gl.uniform1i(uniforms.pass, 0);
       gl.uniform4f(uniforms.body, 0, 0, 0, opacity * (light ? 0.5 : 0.92));
       gl.uniform4f(uniforms.pose, 0, 0, snapshot.elapsedSec, 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      drawStarlight(gl, width, height);
     }
 
     // Pass 1 & 2: 按深度顺序绘制地球和月球纯 ASCII 球体
@@ -524,13 +528,20 @@ export class GlobePass {
   }
 
   clear(): void {
+    if (this.disposed || this.contextLost || this.gl.isContextLost()) return;
     this.gl.clear(this.gl.COLOR_BUFFER_BIT);
   }
 
   dispose(): void {
     this.disposed = true;
-    for (const tex of this.textures) this.gl.deleteTexture(tex);
-    this.gl.deleteTexture(this.atlasTexture);
-    this.gl.deleteProgram(this.program);
+    this.loadGen += 1;
+    if (!this.gl.isContextLost()) {
+      for (const tex of this.textures) this.gl.deleteTexture(tex);
+      if (this.atlasTexture) this.gl.deleteTexture(this.atlasTexture);
+      if (this.program) this.gl.deleteProgram(this.program);
+    }
+    this.textures = [];
+    this.atlasTexture = null;
+    this.program = null;
   }
 }

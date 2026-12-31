@@ -1,5 +1,11 @@
 # dsh-asciify
 
+[![dsh-asciify 官方宣传片（点击观看 1080p 有声高清 MP4）](assets/showcase.gif)](assets/showcase.mp4)
+
+<p align="center">
+  <a href="assets/showcase.mp4"><b>▶ 观看 1080p 有声高清宣传片（30s · 含配乐与音效）</b></a>
+</p>
+
 > **给人类用户：不用自己看下面，直接把这个仓库链接发给你的 AI（DSH / Claude / Codex 等），让它照着下面的部署说明帮你装好就行。**
 
 DeepSeek Harness (DSH) 的纯 ASCII 地球与月球空态背景插件。
